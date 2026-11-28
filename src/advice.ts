@@ -309,10 +309,12 @@ function isCredentialSourceReading(attempt: SourceAttempt): boolean {
 }
 
 /**
- * Kimi has no delegated refresh. A soft-expired login stays read-only, and the
- * remedy names the CLI that owns the store the reading came from: `pi` when
- * Pi's `kimi-coding` entry defines it, `kimi` when the Kimi Code CLI store
- * does. A hard sign-out has no `expired_refreshable` status, so it stays silent.
+ * A soft-expired stored Kimi login stays read-only, and the remedy names the
+ * CLI that owns the store the reading came from: `pi` when Pi's `kimi-coding`
+ * entry defines it, `kimi` when the Kimi Code CLI store does. The Kimi Code
+ * CLI lane may delegate one bounded refresh to the vendor CLI, and Pi's lane
+ * never does; either way quota-axi itself never rotates credentials. A hard
+ * sign-out has no `expired_refreshable` status, so it stays silent.
  */
 function kimiTokenRefreshRemedy(provider: ProviderQuota): string | undefined {
   if (
@@ -472,9 +474,9 @@ function claudeSiblingRefreshHelpLine(provider: ProviderQuota): string {
 
 function kimiTokenRefreshHelpLine(remedy: string | undefined): string {
   if (remedy === KIMI_CODE_TOKEN_REFRESH_REMEDY_COMMAND) {
-    return "Kimi access token expired and a refresh token is stored; quota-axi has no evidence of a sign-out. If that refresh token is still valid, Kimi Code can renew the access token on its next request. quota-axi cannot confirm fresh quota until then. To attempt a fresh reading now, run a Kimi Code session with `kimi` once. quota-axi stays read-only and never rotates Kimi credentials.";
+    return "Kimi's short-lived access token expired and a refresh token is stored; the login is not signed out. Kimi Code renews the access token on its next request, and quota stays unknown until then. For a fresh reading now, tell your user to run a Kimi Code session with `kimi` once. quota-axi stays read-only and never rotates Kimi credentials.";
   }
-  return "Pi's Kimi access token expired and a refresh token is stored; quota-axi has no evidence of a sign-out. If that refresh token is still valid, Pi can renew the access token the next time a Kimi model is used in `pi`. quota-axi cannot confirm fresh quota until then. To attempt a fresh reading now, use a Kimi model in `pi` once. quota-axi stays read-only and never rotates Kimi credentials.";
+  return "Kimi's short-lived access token expired and a refresh token is stored; the login is not signed out. Pi renews it the next time a Kimi model is used in `pi`, and quota stays unknown until then. For a fresh reading now, tell your user to use a Kimi model in `pi` once. quota-axi stays read-only and never rotates Kimi credentials.";
 }
 
 function grokTokenRefreshHelpLine(): string {

@@ -3114,6 +3114,7 @@ describe("CLI plumbing via the axi SDK", () => {
     );
     expect(output).toContain("deepseek,test,none,available,none");
     expect(output).toContain("openrouter,test,none,available,none");
+    expect(output).toContain("muse,test,none,available,none");
     expect(output).not.toContain("unknown argument");
     expect(process.exitCode).toBeUndefined();
   });

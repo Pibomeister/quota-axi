@@ -541,24 +541,81 @@ server.listen(0, "127.0.0.1", () => {
     expect(JSON.stringify(run)).not.toContain("printed-by-loopback-body");
   });
 
-  it("never sends the run-scoped token to a non-loopback origin", async () => {
-    // 192.0.2.1 is TEST-NET-1: unroutable, so a request sent there would
-    // outlive the child and turn the run unconfirmed. Fail-closed means the
-    // child's own quick exit is what settles the run instead.
+  it("never sends the run-scoped token to an origin other than http://127.0.0.1", async () => {
+    // Each rejected ready line still names a port that reaches this stub's own
+    // 127.0.0.1 listener, so any request sent to one would be recorded as a
+    // connection; the guard must leave that count at zero.
+    const seen = join(tempDir, "loopback-connections.json");
     const stub = installLoopbackStub(`
-process.stdout.write(JSON.stringify({
-  origin: "http://192.0.2.1:9",
-  token: ${JSON.stringify(LOOPBACK_TOKEN)},
-}) + "\\n");
-setTimeout(() => process.exit(0), 300);
+const net = require("node:net");
+const { writeFileSync } = require("node:fs");
+let connections = 0;
+const server = net.createServer((socket) => {
+  connections += 1;
+  socket.destroy();
+});
+server.listen(0, "127.0.0.1", () => {
+  const port = server.address().port;
+  for (const origin of [
+    "https://127.0.0.1:" + port,
+    "http://0.0.0.0:" + port,
+    "http://localhost:" + port,
+    "http://[::ffff:127.0.0.1]:" + port,
+  ]) {
+    process.stdout.write(JSON.stringify({
+      origin,
+      token: ${JSON.stringify(LOOPBACK_TOKEN)},
+    }) + "\\n");
+  }
+  setTimeout(() => {
+    writeFileSync(${JSON.stringify(seen)}, JSON.stringify(connections));
+    process.exit(0);
+  }, 700);
+});
 `);
-    const started = Date.now();
 
     const run = await runRefreshDelegate(loopbackDelegate(stub));
 
     expect(run).toEqual({ status: "ran", exitCode: 0 });
-    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(JSON.parse(readFileSync(seen, "utf8"))).toBe(0);
     expect(JSON.stringify(run)).not.toContain(LOOPBACK_TOKEN);
+  });
+
+  it("aborts a hanging usage request at the wait budget and still attempts the shutdown", async () => {
+    const seen = join(tempDir, "loopback-seen.json");
+    const stub = installLoopbackStub(`
+const http = require("node:http");
+const { writeFileSync } = require("node:fs");
+const requests = [];
+const server = http.createServer((req, res) => {
+  requests.push({ method: req.method, url: req.url });
+  if (req.url.startsWith("/api/v1/oauth/usage")) return;
+  res.end("{}");
+  writeFileSync(${JSON.stringify(seen)}, JSON.stringify(requests));
+  setTimeout(() => process.exit(0), 10);
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(JSON.stringify({
+    origin: "http://127.0.0.1:" + server.address().port,
+    token: ${JSON.stringify(LOOPBACK_TOKEN)},
+  }) + "\\n");
+});
+setTimeout(() => process.exit(4), 10_000);
+`);
+    const started = Date.now();
+
+    const run = await runRefreshDelegate(loopbackDelegate(stub, 400));
+
+    expect(run).toEqual({ status: "unconfirmed", error: "refresh_timed_out" });
+    expect(Date.now() - started).toBeLessThan(1_500);
+    await waitForFile(seen);
+    // The shutdown arrives after the aborted usage request, well inside the
+    // budget plus the shutdown's own 2 s, rather than when the vendor answers.
+    expect(Date.now() - started).toBeLessThan(2_400);
+    expect(JSON.parse(readFileSync(seen, "utf8"))).toEqual([
+      { method: "GET", url: "/api/v1/oauth/usage" },
+      { method: "POST", url: "/api/v1/shutdown?if_idle=true" },
+    ]);
   });
 
   it("still attempts the shutdown request when an earlier request fails", async () => {

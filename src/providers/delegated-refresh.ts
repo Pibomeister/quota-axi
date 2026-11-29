@@ -160,6 +160,7 @@ export async function runRefreshDelegate(
     const useLoopback = Boolean(
       !useStdioRpc && loopbackRequests && loopbackRequests.length > 0,
     );
+    const deadline = Date.now() + delegate.waitBudgetMs;
     let child: ChildProcess;
     try {
       child = spawn(executable, [...delegate.args], {
@@ -209,7 +210,7 @@ export async function runRefreshDelegate(
     if (useStdioRpc && rpcRequests) {
       driveStdioRpcSequence(child, rpcRequests);
     } else if (useLoopback && loopbackRequests) {
-      driveLoopbackSequence(child, loopbackRequests);
+      driveLoopbackSequence(child, loopbackRequests, deadline);
     }
 
     child.on("error", () =>
@@ -291,11 +292,15 @@ function driveStdioRpcSequence(
  * as any matching `http.res` envelope does on the stdio bridge, and a request
  * that fails outright still advances it, so the vendor's own cleanup request
  * (the shutdown) is always attempted; response bodies are cancelled unread.
- * The child's `close` or the wait budget settles the run.
+ * Every request but the last is aborted at the wait budget's deadline, and the
+ * last gets at least `LOOPBACK_CLEANUP_TIMEOUT_MS`, so no request outlives the
+ * budget by more than that. The child's `close` or the wait budget settles
+ * the run.
  */
 function driveLoopbackSequence(
   child: ChildProcess,
   requests: readonly RefreshDelegateLoopbackRequest[],
+  deadline: number,
 ): void {
   const stdout = child.stdout;
   if (!stdout) return;
@@ -326,6 +331,7 @@ function driveLoopbackSequence(
     void sendLoopbackRequests(
       { origin: envelope.origin, token: envelope.token },
       requests,
+      deadline,
     );
   };
 
@@ -344,22 +350,25 @@ function isLoopbackHttpOrigin(origin: string): boolean {
   } catch {
     return false;
   }
-  if (url.protocol !== "http:") return false;
-  return (
-    url.hostname === "127.0.0.1" ||
-    url.hostname === "localhost" ||
-    url.hostname === "[::1]"
-  );
+  return url.protocol === "http:" && url.hostname === "127.0.0.1";
 }
+
+const LOOPBACK_CLEANUP_TIMEOUT_MS = 2_000;
 
 async function sendLoopbackRequests(
   ready: { origin: string; token: string },
   requests: readonly RefreshDelegateLoopbackRequest[],
+  deadline: number,
 ): Promise<void> {
   const base = ready.origin.endsWith("/")
     ? ready.origin.slice(0, -1)
     : ready.origin;
-  for (const request of requests) {
+  for (const [index, request] of requests.entries()) {
+    const remainingMs = Math.max(0, deadline - Date.now());
+    const timeoutMs =
+      index === requests.length - 1
+        ? Math.max(remainingMs, LOOPBACK_CLEANUP_TIMEOUT_MS)
+        : remainingMs;
     try {
       // Direct fetch on purpose: the shared provider transport honours proxy
       // environment variables, and a proxied loopback call would carry the
@@ -368,14 +377,15 @@ async function sendLoopbackRequests(
         method: request.method,
         headers: { authorization: `Bearer ${ready.token}` },
         redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
       });
       await response.body?.cancel().catch(() => undefined);
     } catch {
       // A failed request never stops the sequence: the requests after it are
       // the vendor's own cleanup (the shutdown), and a server that failed to
       // answer one call may still answer the next. `close` or the wait budget
-      // settles the run either way, and a sequence that outlives the budget
-      // still reaches the orphaned server, all without signalling the vendor.
+      // settles the run either way, and a request aborted at the deadline
+      // still lets the shutdown reach the server, without signalling the vendor.
       continue;
     }
   }

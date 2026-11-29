@@ -561,6 +561,56 @@ setTimeout(() => process.exit(0), 300);
     expect(JSON.stringify(run)).not.toContain(LOOPBACK_TOKEN);
   });
 
+  it("still attempts the shutdown request when an earlier request fails", async () => {
+    // The first request is answered with a destroyed socket, so its fetch
+    // rejects; the vendor's own cleanup request must still reach the server,
+    // or a failed call would leave the loopback server running.
+    const seen = join(tempDir, "loopback-seen.json");
+    const stub = installLoopbackStub(`
+const http = require("node:http");
+const { writeFileSync } = require("node:fs");
+const requests = [];
+const server = http.createServer((req, res) => {
+  requests.push({
+    method: req.method,
+    url: req.url,
+    authorization: req.headers.authorization ?? null,
+  });
+  if (req.url.startsWith("/api/v1/oauth/usage")) {
+    req.socket.destroy();
+    return;
+  }
+  res.setHeader("content-type", "application/json");
+  res.end(JSON.stringify({ code: 0 }));
+  writeFileSync(${JSON.stringify(seen)}, JSON.stringify(requests));
+  setTimeout(() => server.close(() => process.exit(0)), 10);
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(JSON.stringify({
+    origin: "http://127.0.0.1:" + server.address().port,
+    token: ${JSON.stringify(LOOPBACK_TOKEN)},
+  }) + "\\n");
+});
+`);
+
+    const run = await runRefreshDelegate(loopbackDelegate(stub));
+
+    expect(run).toEqual({ status: "ran", exitCode: 0 });
+    expect(JSON.parse(readFileSync(seen, "utf8"))).toEqual([
+      {
+        method: "GET",
+        url: "/api/v1/oauth/usage",
+        authorization: `Bearer ${LOOPBACK_TOKEN}`,
+      },
+      {
+        method: "POST",
+        url: "/api/v1/shutdown?if_idle=true",
+        authorization: `Bearer ${LOOPBACK_TOKEN}`,
+      },
+    ]);
+    expect(JSON.stringify(run)).not.toContain(LOOPBACK_TOKEN);
+  });
+
   it("stops waiting for a loopback server that never becomes ready without signalling it", async () => {
     const signalled = join(tempDir, "signalled");
     const finished = join(tempDir, "finished");

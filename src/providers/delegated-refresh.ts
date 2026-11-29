@@ -288,9 +288,10 @@ function driveStdioRpcSequence(
  * Drive the vendor's loopback server mode: wait for the child's one JSON
  * ready line, then replay the declared requests against the loopback origin
  * it names. Any HTTP response - any status - advances the sequence, exactly
- * as any matching `http.res` envelope does on the stdio bridge; response
- * bodies are cancelled unread. A request that never gets a response stops
- * the sequence, and the child's `close` or the wait budget settles the run.
+ * as any matching `http.res` envelope does on the stdio bridge, and a request
+ * that fails outright still advances it, so the vendor's own cleanup request
+ * (the shutdown) is always attempted; response bodies are cancelled unread.
+ * The child's `close` or the wait budget settles the run.
  */
 function driveLoopbackSequence(
   child: ChildProcess,
@@ -370,10 +371,12 @@ async function sendLoopbackRequests(
       });
       await response.body?.cancel().catch(() => undefined);
     } catch {
-      // The server is gone or never answered; `close` or the budget settles
-      // the run. A late answer after the budget expired still advances the
-      // sequence, so the shutdown request reaches the orphaned server.
-      return;
+      // A failed request never stops the sequence: the requests after it are
+      // the vendor's own cleanup (the shutdown), and a server that failed to
+      // answer one call may still answer the next. `close` or the wait budget
+      // settles the run either way, and a sequence that outlives the budget
+      // still reaches the orphaned server, all without signalling the vendor.
+      continue;
     }
   }
 }

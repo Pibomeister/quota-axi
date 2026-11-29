@@ -239,6 +239,30 @@ describe("Codex home list", () => {
     expect(result.providers[1].windows[0].percentRemaining).toBe(30);
   });
 
+  it("serves the newest stale reading after the home list narrows", async () => {
+    const selected = writeCodexHome(
+      "selected",
+      "selected-token",
+      "acct-selected",
+    );
+    const listed = writeCodexHome("listed", "listed-token", "acct-listed");
+    vi.stubEnv("QUOTA_AXI_CODEX_HOMES", listed);
+    await readCodex(["--provider", "codex", "--full", "--json"]);
+
+    vi.stubEnv("QUOTA_AXI_CODEX_HOMES", selected);
+    writeCodexHome("selected", "team-token", "acct-selected");
+    await readCodex(["--provider", "codex", "--full", "--json"]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null, { status: 503 })),
+    );
+
+    const result = await readCodex(["--provider", "codex", "--full", "--json"]);
+    expect(result.providers).toHaveLength(1);
+    expect(result.providers[0].state.status).toBe("stale");
+    expect(result.providers[0].windows[0].percentRemaining).toBe(30);
+  });
+
   it("preserves a Pi lane's cached windows when listed homes expand the collection", async () => {
     const listed = writeCodexHome("listed", "listed-token", "acct-listed");
     writePiAccounts({

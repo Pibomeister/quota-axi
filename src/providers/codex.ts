@@ -315,7 +315,11 @@ async function discoverCodexAccounts(
         delegateEligible: true,
       },
       fetchQuota: (options) =>
-        fetchSingleWinnerQuota(dependencies, options, CODEX_HOME_ACCOUNT_KEY),
+        fetchSingleWinnerQuota(
+          dependencies,
+          options,
+          additions.length > 0 ? CODEX_HOME_ACCOUNT_KEY : undefined,
+        ),
       inspectAuth: () =>
         inspectAuthWithDependencies(dependencies, nativeAccount),
     },

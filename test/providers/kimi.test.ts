@@ -2655,6 +2655,7 @@ describe("Kimi credential outcomes and cache policy", () => {
       fetch: request,
       runRefreshDelegate: delegate,
       deleteCachedProvider: remove,
+      platform: "linux",
     }).fetchQuota({ allowKeychainPrompt: false, refreshCredentials: true });
 
     expect(delegate).toHaveBeenCalledOnce();
@@ -2681,6 +2682,83 @@ describe("Kimi credential outcomes and cache policy", () => {
         stale: false,
         sourcesTried: ["pi:kimi-coding", "kimi-code-cli", "kimi-cli-refresh"],
       },
+      attempts: [
+        {
+          source: "pi:kimi-coding",
+          status: "skipped",
+          error: "kimi_credential_unavailable",
+        },
+        {
+          source: "kimi-code-cli",
+          status: "failed",
+          error: "kimi_code_cli_access_token_expired",
+        },
+        { source: "kimi-cli-refresh", status: "success" },
+        { source: "kimi-code-cli", status: "success" },
+      ],
+    });
+    expect(JSON.stringify(report)).not.toContain("soft-expired-cli-token");
+    expect(JSON.stringify(report)).not.toContain("rotated-cli-token");
+  });
+
+  it("delegates through the Kimi CLI loopback server on Windows, where the daemon's AF_UNIX socket can be unavailable", async () => {
+    // On Windows the ensure-daemon bridge's unix-socket listen can be refused
+    // machine-wide, and the vendor only reports that ~30s in - past the wait
+    // budget. The loopback server mode serves the same vendor-owned rotation
+    // over 127.0.0.1, so the delegate declares that transport instead.
+    let currentResolution: KimiCodeCliCredentialResolution = {
+      status: "expired",
+      refreshable: true,
+      accessToken: "soft-expired-cli-token",
+      baseUrl: "https://api.kimi.com/coding/v1",
+    };
+    const cliSource: KimiCodeCliCredentialSource = {
+      select: vi.fn(async () => TEST_SELECTION),
+      resolve: vi.fn(async () => currentResolution),
+      inspect: vi.fn(async () => "expired_refreshable" as const),
+    };
+    const delegate = vi.fn(async () => {
+      currentResolution = {
+        status: "available",
+        accessToken: "rotated-cli-token",
+        baseUrl: "https://api.kimi.com/coding/v1",
+      };
+      return { status: "ran" as const, exitCode: 0 };
+    });
+    const request = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Headers(init?.headers).get("authorization") ===
+        "Bearer rotated-cli-token"
+          ? jsonResponse(SUCCESS_PAYLOAD)
+          : new Response(null, { status: 401 }),
+    );
+
+    const report = await testAdapter({
+      broker: broker({ status: "missing" }),
+      cliCredentialSource: cliSource,
+      fetch: request,
+      runRefreshDelegate: delegate,
+      platform: "win32",
+    }).fetchQuota({ allowKeychainPrompt: false, refreshCredentials: true });
+
+    expect(delegate).toHaveBeenCalledOnce();
+    expect(delegate).toHaveBeenCalledWith({
+      source: "kimi-cli-refresh",
+      command: "kimi",
+      args: ["server", "--json", "--port", "0"],
+      waitBudgetMs: 10_000,
+      env: {
+        KIMI_CODE_HOME: TEST_SELECTION.codeHome,
+        KIMI_CODE_MODEL_CATALOG_REFRESH_ON_START: "0",
+      },
+      loopbackRequests: [
+        { method: "GET", path: "/api/v1/oauth/usage" },
+        { method: "POST", path: "/api/v1/shutdown?if_idle=true" },
+      ],
+    });
+    expect(report).toMatchObject({
+      source: "api",
+      state: { status: "fresh", stale: false },
       attempts: [
         {
           source: "pi:kimi-coding",

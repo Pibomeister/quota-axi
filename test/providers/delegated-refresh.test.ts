@@ -440,6 +440,170 @@ process.stdin.on("end", () => {
   },
 );
 
+/**
+ * The loopback server mode exists for Windows, where the stdio daemon
+ * bridge's AF_UNIX socket can be unavailable, so unlike the `#!/bin/sh`
+ * suites above these run everywhere: the stub vendor is a Node program
+ * started through an absolute `process.execPath`, never a shell shim.
+ */
+describe("loopback server delegated refresh machinery", () => {
+  const LOOPBACK_TOKEN = "loopback-run-token-fixture-551";
+
+  function installLoopbackStub(source: string): string {
+    const file = join(tempDir, "loopback-stub.cjs");
+    writeFileSync(file, source);
+    return file;
+  }
+
+  function loopbackDelegate(
+    stub: string,
+    waitBudgetMs = 5_000,
+  ): RefreshDelegate {
+    return {
+      source: "kimi-cli-refresh",
+      command: process.execPath,
+      args: [stub],
+      waitBudgetMs,
+      loopbackRequests: [
+        { method: "GET", path: "/api/v1/oauth/usage" },
+        { method: "POST", path: "/api/v1/shutdown?if_idle=true" },
+      ],
+    };
+  }
+
+  it("replays the declared requests against the child's ready origin and keeps the token out of the result", async () => {
+    const seen = join(tempDir, "loopback-seen.json");
+    const stub = installLoopbackStub(`
+const http = require("node:http");
+const { writeFileSync } = require("node:fs");
+const requests = [];
+const server = http.createServer((req, res) => {
+  requests.push({
+    method: req.method,
+    url: req.url,
+    authorization: req.headers.authorization ?? null,
+    host: req.headers.host ?? null,
+  });
+  res.setHeader("content-type", "application/json");
+  res.end(JSON.stringify({ code: 0, data: { access_token: "printed-by-loopback-body" } }));
+  if (req.url.startsWith("/api/v1/shutdown")) {
+    writeFileSync(${JSON.stringify(seen)}, JSON.stringify(requests));
+    setTimeout(() => server.close(() => process.exit(0)), 10);
+  }
+});
+server.listen(0, "127.0.0.1", () => {
+  const ready = JSON.stringify({
+    origin: "http://127.0.0.1:" + server.address().port,
+    token: ${JSON.stringify(LOOPBACK_TOKEN)},
+    kimi_agent_protocol_version: "1.0.0",
+  });
+  process.stdout.write("not json at all\\n");
+  process.stdout.write(JSON.stringify({ unrelated: true }) + "\\n");
+  process.stdout.write(ready.slice(0, 12));
+  process.stdout.write(ready.slice(12) + "\\n");
+});
+`);
+
+    const run = await runRefreshDelegate(loopbackDelegate(stub));
+
+    expect(run).toEqual({ status: "ran", exitCode: 0 });
+    const observed = JSON.parse(readFileSync(seen, "utf8")) as {
+      method: string;
+      url: string;
+      authorization: string | null;
+      host: string | null;
+    }[];
+    expect(
+      observed.map(({ method, url, authorization }) => ({
+        method,
+        url,
+        authorization,
+      })),
+    ).toEqual([
+      {
+        method: "GET",
+        url: "/api/v1/oauth/usage",
+        authorization: `Bearer ${LOOPBACK_TOKEN}`,
+      },
+      {
+        method: "POST",
+        url: "/api/v1/shutdown?if_idle=true",
+        authorization: `Bearer ${LOOPBACK_TOKEN}`,
+      },
+    ]);
+    // Every call stayed on the loopback origin the child printed.
+    for (const request of observed) {
+      expect(request.host).toMatch(/^127\.0\.0\.1(:\d+)?$/);
+    }
+    // The run-scoped token authenticates the loopback calls and nothing else:
+    // it is never part of what the run reports, and neither is any body.
+    expect(JSON.stringify(run)).not.toContain(LOOPBACK_TOKEN);
+    expect(JSON.stringify(run)).not.toContain("printed-by-loopback-body");
+  });
+
+  it("never sends the run-scoped token to a non-loopback origin", async () => {
+    // 192.0.2.1 is TEST-NET-1: unroutable, so a request sent there would
+    // outlive the child and turn the run unconfirmed. Fail-closed means the
+    // child's own quick exit is what settles the run instead.
+    const stub = installLoopbackStub(`
+process.stdout.write(JSON.stringify({
+  origin: "http://192.0.2.1:9",
+  token: ${JSON.stringify(LOOPBACK_TOKEN)},
+}) + "\\n");
+setTimeout(() => process.exit(0), 300);
+`);
+    const started = Date.now();
+
+    const run = await runRefreshDelegate(loopbackDelegate(stub));
+
+    expect(run).toEqual({ status: "ran", exitCode: 0 });
+    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(JSON.stringify(run)).not.toContain(LOOPBACK_TOKEN);
+  });
+
+  it("stops waiting for a loopback server that never becomes ready without signalling it", async () => {
+    const signalled = join(tempDir, "signalled");
+    const finished = join(tempDir, "finished");
+    const stub = installLoopbackStub(`
+const { writeFileSync } = require("node:fs");
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+  process.on(signal, () => writeFileSync(${JSON.stringify(signalled)}, signal));
+}
+setTimeout(() => {
+  writeFileSync(${JSON.stringify(finished)}, "ok");
+  process.exit(0);
+}, 1200);
+`);
+    const delegate = loopbackDelegate(stub, 250);
+    const started = Date.now();
+
+    const run = await runRefreshDelegate(delegate);
+
+    expect(run).toEqual({
+      status: "unconfirmed",
+      error: "refresh_timed_out",
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(refreshDelegateAttempt(delegate, run)).toEqual({
+      source: "kimi-cli-refresh",
+      status: "failed",
+      error: "refresh_timed_out",
+      degraded: false,
+    });
+
+    await waitForFile(finished);
+    expect(existsSync(signalled)).toBe(false);
+  });
+
+  it("reports the vendor's own exit when it ends before any ready line", async () => {
+    const stub = installLoopbackStub("process.exit(3);\n");
+
+    const run = await runRefreshDelegate(loopbackDelegate(stub));
+
+    expect(run).toEqual({ status: "ran", exitCode: 3 });
+  });
+});
+
 type ClaudeStub = { invocationCount(): number; arguments(): string[] };
 
 function stubClaudeCli(options: { rotateTo?: string } = {}): ClaudeStub {

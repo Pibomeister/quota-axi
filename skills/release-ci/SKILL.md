@@ -17,7 +17,7 @@ This document describes the automated release pipeline, CI workflow constraints,
   - Automatically manages version bumps, changelog generation, and release PRs.
   - `.release-please-manifest.json` was primed at `0.1.0` (the version published manually before release-please integration); release-please updates it with each release.
   - `release-please-config.json` locks `bootstrap-sha` to `9f5dc949c50ab8ac0a441be777e1c3693ee0b612` (the commit producing the published 0.1.0 package). Never alter this SHA unless correcting the published baseline.
-  - **Never Hand-Edit Generated Files**: Do not manually edit `CHANGELOG.md` or `.release-please-manifest.json`. A guard workflow (`.github/workflows/guard-generated-files.yml`) automatically rejects PRs that touch them.
+  - **Never Hand-Edit Generated Files**: Do not manually edit `CHANGELOG.md` or `.release-please-manifest.json`. A guard workflow (`.github/workflows/guard-generated-files.yml`) automatically rejects PRs that change them, except release-please's own PRs and upstream syncs whose content is byte-identical to the same file on `kunchenguid/quota-axi` main (decided by file content, never commit author or message).
 - **npm Publishing**:
   - Merging the release PR triggers `.github/workflows/release-please.yml` to publish to npm.
   - Uses npm's OIDC trusted-publisher flow (`id-token: write` + `--provenance`) without stored token secrets.

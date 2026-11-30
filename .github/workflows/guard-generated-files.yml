@@ -35,14 +35,50 @@ jobs:
           # Need history on both sides of the merge-base so `git diff base...head`
           # reflects exactly what GitHub shows as "Files changed".
           fetch-depth: 0
+          # The upstream fetch below is anonymous; keep the job token out of git.
+          persist-credentials: false
 
       - name: Check PR does not modify release-please-generated files
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # Public upstream, fetched read-only and anonymously. A guarded file
+          # whose content at the PR head is byte-identical to upstream main's is
+          # an upstream sync, not a hand edit. Commit authors and messages can be
+          # forged, so only file content decides the exemption.
+          UPSTREAM_URL: https://github.com/kunchenguid/quota-axi
         run: |
           set -eu
           files=$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")
+
+          upstream_ref=refs/guard-generated-files/upstream-main
+          upstream_state=""
+          # Fetch upstream main at most once, and only when a guarded file
+          # changed. A failed fetch leaves no exemption (fail closed).
+          fetch_upstream() {
+            if [ -z "$upstream_state" ]; then
+              if GIT_TERMINAL_PROMPT=0 git fetch --no-tags --depth=1 \
+                "$UPSTREAM_URL" "+refs/heads/main:${upstream_ref}"; then
+                upstream_state=ok
+              else
+                echo "::warning::Could not fetch ${UPSTREAM_URL} main; no upstream-sync exemption applies."
+                upstream_state=failed
+              fi
+            fi
+            [ "$upstream_state" = ok ]
+          }
+
+          # True only when the file exists at both the PR head and upstream main
+          # and the two blobs are byte-identical.
+          matches_upstream() {
+            fetch_upstream || return 1
+            tmp=$(mktemp -d)
+            git cat-file blob "${HEAD_SHA}:$1" > "$tmp/head" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+            git cat-file blob "${upstream_ref}:$1" > "$tmp/upstream" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+            if cmp -s "$tmp/head" "$tmp/upstream"; then rm -rf "$tmp"; return 0; fi
+            rm -rf "$tmp"
+            return 1
+          }
 
           violated=""
           for path in CHANGELOG.md .release-please-manifest.json; do
@@ -51,7 +87,11 @@ jobs:
               # A PR that creates it for the first time (e.g. wiring up
               # release-please) is not hand-editing bot-owned content.
               if git cat-file -e "${BASE_SHA}:${path}" 2>/dev/null; then
-                violated="${violated} ${path}"
+                if matches_upstream "$path"; then
+                  echo "${path} is byte-identical to ${UPSTREAM_URL} main; upstream sync exempted."
+                else
+                  violated="${violated} ${path}"
+                fi
               fi
             fi
           done

@@ -1,7 +1,17 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
 import { load as loadYaml } from "js-yaml";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -497,5 +507,239 @@ describe("release-please CI exclusions", () => {
     ]);
     expect(on!.release).toBeUndefined();
     expect(on!.workflow_dispatch).toBeUndefined();
+  });
+});
+
+type GuardStep = {
+  name?: unknown;
+  uses?: unknown;
+  with?: Record<string, unknown>;
+  env?: Record<string, unknown>;
+  run?: unknown;
+};
+
+type GuardWorkflow = {
+  permissions?: unknown;
+  jobs?: Record<string, { if?: unknown; steps?: GuardStep[] }>;
+};
+
+const guardPath = join(workflowsDir, "guard-generated-files.yml");
+const upstreamUrl = "https://github.com/kunchenguid/quota-axi";
+const guardFailureMessage =
+  "::error::This PR modifies release-please-generated files:";
+
+function loadGuard(): {
+  doc: GuardWorkflow;
+  checkout: GuardStep;
+  check: GuardStep;
+  condition: ExpressionNode;
+} {
+  const doc = loadYaml(readFileSync(guardPath, "utf8")) as GuardWorkflow;
+  const jobs = Object.values(doc.jobs ?? {});
+  expect(jobs).toHaveLength(1);
+  const steps = jobs[0]!.steps ?? [];
+  expect(steps).toHaveLength(2);
+  return {
+    doc,
+    checkout: steps[0]!,
+    check: steps[1]!,
+    condition: parseExpression(String(jobs[0]!.if)),
+  };
+}
+
+describe("generated-files guard upstream-sync exemption", () => {
+  const scratch: string[] = [];
+  afterEach(() => {
+    for (const dir of scratch.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the author exemption, paths-ignore, and read-only permissions", () => {
+    const { doc, checkout, check, condition } = loadGuard();
+    expect(doc.permissions).toEqual({ contents: "read" });
+    expect(gateRunsForAuthor(condition, "github-actions[bot]")).toBe(false);
+    expect(gateRunsForAuthor(condition, "release-please[bot]")).toBe(false);
+    expect(gateRunsForAuthor(condition, "human-contributor")).toBe(true);
+
+    const pr = loadWorkflowOn(guardPath)!.pull_request as Record<
+      string,
+      unknown
+    >;
+    expect(pr["paths-ignore"]).toEqual([
+      ".release-please-manifest.json",
+      "CHANGELOG.md",
+      "package.json",
+    ]);
+
+    // The upstream comparison is anonymous: no secret is referenced and the
+    // checkout token is not left in git config for the upstream fetch.
+    expect(readFileSync(guardPath, "utf8")).not.toMatch(/secrets\./);
+    expect(checkout.uses).toBe("actions/checkout@v4");
+    expect(checkout.with?.["persist-credentials"]).toBe(false);
+    expect(check.env?.UPSTREAM_URL).toBe(upstreamUrl);
+    // Exemption is decided by content alone, never by commit author or message.
+    const run = String(check.run);
+    expect(run).toMatch(/cmp -s/);
+    expect(run).not.toMatch(
+      /git log|%an|%ae|commit\.author|head_commit|user\.login/,
+    );
+  });
+
+  describe("check script", () => {
+    const git = (cwd: string, ...args: string[]) => {
+      const result = spawnSync("git", args, { cwd, env: gitEnv(cwd) });
+      if (result.status !== 0) {
+        throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
+      }
+      return result.stdout.toString().trim();
+    };
+    const gitEnv = (cwd: string): NodeJS.ProcessEnv => ({
+      PATH: process.env.PATH,
+      HOME: cwd,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "test",
+      GIT_AUTHOR_EMAIL: "test@example.invalid",
+      GIT_COMMITTER_NAME: "test",
+      GIT_COMMITTER_EMAIL: "test@example.invalid",
+    });
+    const commit = (repo: string, files: Record<string, string | null>) => {
+      for (const [path, content] of Object.entries(files)) {
+        if (content === null) {
+          git(repo, "rm", "-q", path);
+        } else {
+          writeFileSync(join(repo, path), content);
+          git(repo, "add", path);
+        }
+      }
+      git(repo, "commit", "-q", "--allow-empty", "-m", "chore: sync");
+      return git(repo, "rev-parse", "HEAD");
+    };
+
+    const upstreamFiles = {
+      "CHANGELOG.md": "# Changelog\n\n## 1.1.0\n\n- upstream release\n",
+      ".release-please-manifest.json": '{\n  ".": "1.1.0"\n}\n',
+    };
+
+    function setup() {
+      const dir = mkdtempSync(join(tmpdir(), "guard-generated-files-"));
+      scratch.push(dir);
+      const upstream = join(dir, "upstream");
+      const pr = join(dir, "pr");
+      mkdirSync(upstream);
+      mkdirSync(pr);
+      git(upstream, "init", "-q", "-b", "main");
+      commit(upstream, upstreamFiles);
+      git(pr, "init", "-q", "-b", "main");
+      const base = commit(pr, {
+        "CHANGELOG.md": "# Changelog\n\n## 1.0.0\n",
+        ".release-please-manifest.json": '{\n  ".": "1.0.0"\n}\n',
+      });
+      return { pr, base, upstreamUrl: pathToFileURL(upstream).href };
+    }
+
+    function runGuard(
+      pr: string,
+      base: string,
+      head: string,
+      upstream: string,
+    ) {
+      const { check } = loadGuard();
+      const result = spawnSync(
+        "bash",
+        ["--noprofile", "--norc", "-eo", "pipefail", "-c", String(check.run)],
+        {
+          cwd: pr,
+          env: {
+            ...gitEnv(pr),
+            BASE_SHA: base,
+            HEAD_SHA: head,
+            UPSTREAM_URL: upstream,
+          },
+        },
+      );
+      return {
+        status: result.status,
+        stdout: result.stdout.toString(),
+        stderr: result.stderr.toString(),
+      };
+    }
+
+    it("exempts guarded files byte-identical to upstream main", () => {
+      const { pr, base, upstreamUrl: url } = setup();
+      const head = commit(pr, upstreamFiles);
+      const result = runGuard(pr, base, head, url);
+      expect(result.stderr).not.toContain(guardFailureMessage);
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain("CHANGELOG.md is byte-identical");
+      expect(result.stdout).toContain(
+        ".release-please-manifest.json is byte-identical",
+      );
+    });
+
+    it("still fails a hand edit with the existing message", () => {
+      const { pr, base, upstreamUrl: url } = setup();
+      const head = commit(pr, {
+        "CHANGELOG.md": upstreamFiles["CHANGELOG.md"] + "- hand edit\n",
+      });
+      const result = runGuard(pr, base, head, url);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`${guardFailureMessage} CHANGELOG.md`);
+      expect(result.stderr).toContain("Do not hand-edit them.");
+    });
+
+    it("fails a near-copy that differs only in trailing bytes", () => {
+      const { pr, base, upstreamUrl: url } = setup();
+      const head = commit(pr, {
+        ".release-please-manifest.json":
+          upstreamFiles[".release-please-manifest.json"].trimEnd(),
+      });
+      const result = runGuard(pr, base, head, url);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        `${guardFailureMessage} .release-please-manifest.json`,
+      );
+    });
+
+    it("exempts only the synced file when another is hand-edited", () => {
+      const { pr, base, upstreamUrl: url } = setup();
+      const head = commit(pr, {
+        "CHANGELOG.md": upstreamFiles["CHANGELOG.md"],
+        ".release-please-manifest.json": '{\n  ".": "9.9.9"\n}\n',
+      });
+      const result = runGuard(pr, base, head, url);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        `${guardFailureMessage} .release-please-manifest.json\n`,
+      );
+    });
+
+    it("fails a deletion of a guarded file", () => {
+      const { pr, base, upstreamUrl: url } = setup();
+      const head = commit(pr, { "CHANGELOG.md": null });
+      const result = runGuard(pr, base, head, url);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`${guardFailureMessage} CHANGELOG.md`);
+    });
+
+    it("fails closed when upstream cannot be fetched", () => {
+      const { pr, base } = setup();
+      const head = commit(pr, upstreamFiles);
+      const missing = pathToFileURL(join(pr, "no-such-upstream")).href;
+      const result = runGuard(pr, base, head, missing);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        `${guardFailureMessage} CHANGELOG.md .release-please-manifest.json`,
+      );
+    });
+
+    it("passes a PR that does not touch guarded files", () => {
+      const { pr, base, upstreamUrl: url } = setup();
+      const head = commit(pr, { "README.md": "hello\n" });
+      const result = runGuard(pr, base, head, url);
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain("No release-please-generated files");
+    });
   });
 });

@@ -32,7 +32,7 @@ This reference details the credential sources, endpoint contracts, quota window 
   2. Pi `openai-codex` and any sibling `openai-codex-*` entries in the same Pi `auth.json`.
   3. CLI fallback via the `app-server` JSON-RPC probe.
 - **Multi-Account Lanes**:
-  - `src/providers/accounts.ts` collects distinct Pi entries and the native `codex-home` lane.
+  - `src/providers/accounts.ts` collects distinct Pi entries and the native `codex-home` lane; opt-in `QUOTA_AXI_CODEX_HOMES` adds isolated listed-home lanes. User-facing semantics are documented in [README Codex homes](../../README.md#codex-homes).
   - Accounts are matched and deduplicated on the ChatGPT account ID reported by the probe/store, never on email or token strings.
   - If a native reading matches an existing Pi lane account ID, it collapses into that lane, publishing whichever reading is fresher; coalescing never removes the shared `codex-home` cache slot by name, so another account's snapshot cannot be discarded. Contract: [README Multiple accounts](../../README.md#multiple-accounts).
 - **Authorization Rules**: OAuth access token is authoritative. An expired `id_token` alone must never mark `auth-json` expired or skip the bearer probe. Never send `OPENAI_API_KEY` to ChatGPT quota endpoints.
@@ -94,8 +94,7 @@ This reference details the credential sources, endpoint contracts, quota window 
   - `src/providers/kimi-code-config.ts` reads `config.toml` (`storage`, `key`, `oauth_host`, `base_url`).
   - Region allowlist restricts requests to Kimi Code's two official deployments (global vs mainland China). Never pair one deployment's token with another's host origin.
   - If configuration cannot be parsed conclusively, mark `environment_unconfirmed` and open no credential to avoid cross-environment cache corruption.
-- **Pi Source & Expiry**:
-  - Pi `kimi-coding` entry (api_key or oauth). Refreshable expired credentials produce non-definitive failures preserving cache. Refresh token values are never read or exchanged.
+- **Credential Sources & Expiry**: See the Kimi section in [README Provider notes](../../README.md#provider-notes) for credential discovery, refreshability, cache preservation, and soft-expiry advice.
 
 ---
 

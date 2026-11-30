@@ -23,9 +23,10 @@ export type KimiCodeCliCredentialResolution =
   | {
       status: "expired";
       /**
-       * True when the same record has a non-empty `refresh_token`, so this
-       * soft expiry has a rotation path the vendor CLI owns. Its value is
-       * inspected only for presence, never retained, rendered, or exchanged.
+       * True when the same record carries a nonempty string `refresh_token`,
+       * so this soft expiry has a rotation path the vendor CLI owns. The value
+       * is classified only (string, not blank) and never retained, rendered,
+       * or exchanged here.
        */
       refreshable: boolean;
       /**
@@ -188,7 +189,7 @@ async function resolveCredential(
   if (!credential || expiresAt === undefined) {
     return { status: "invalid" };
   }
-  const refreshable = hasRefreshToken(credential);
+  const refreshable = hasRefreshValue(credential.refresh_token);
   if (!accessToken) {
     /**
      * Kimi Code CLI overwrites a rejected refresh token's credential file with
@@ -217,11 +218,13 @@ async function resolveCredential(
   return { status: "available", accessToken, baseUrl: environment.baseUrl };
 }
 
-function hasRefreshToken(credential: Record<string, unknown>): boolean {
-  if (!Object.hasOwn(credential, "refresh_token")) return false;
-  const value = credential.refresh_token;
-  if (typeof value === "string") return value.trim().length > 0;
-  return value !== undefined && value !== null && value !== false;
+/**
+ * An empty, blank, or non-string `refresh_token` gives the vendor CLI nothing
+ * to rotate with, so it is no refresh path. Classification only: the value is
+ * not retained.
+ */
+function hasRefreshValue(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
 }
 
 function kimiCodeHome(

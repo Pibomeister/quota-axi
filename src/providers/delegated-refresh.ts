@@ -43,9 +43,14 @@ import type { SourceAttempt } from "../types.js";
  *   definitively failed. The child is spawned in its own process group for the
  *   same reason, so a Ctrl+C aimed at quota-axi (a live `--tui`, most of all)
  *   cannot land on a vendor mid-exchange either.
- * - output is ignored unless fixed RPC frames require matching response ids.
+ * - output is ignored unless fixed RPC frames require matching response ids,
+ *   or a declared loopback server mode requires the child's one ready line.
  *   The RPC reader discards response bodies and never extracts credentials;
  *   refreshed credentials come only from re-reading the vendor's own store.
+ *   The loopback reader keeps only the server's loopback `origin` and its
+ *   run-scoped bearer `token` - a session nonce for the server the child just
+ *   started, never a provider credential - uses it solely against that
+ *   loopback origin, and never logs, reports, or caches it.
  *   After timeout the unreferenced pipes keep draining while quota-axi runs,
  *   so a late response can still advance the sequence and close stdin.
  * - at most one delegated refresh per credential source per quota read, which
@@ -60,6 +65,11 @@ import type { SourceAttempt } from "../types.js";
 
 export type RefreshDelegateRpcRequest = {
   id: string;
+  method: "GET" | "POST";
+  path: string;
+};
+
+export type RefreshDelegateLoopbackRequest = {
   method: "GET" | "POST";
   path: string;
 };
@@ -80,8 +90,23 @@ export type RefreshDelegate = {
    * stdio daemon bridge (`kimi server ensure-daemon`). Sent sequentially as
    * each matching `http.res` frame arrives; response bodies are discarded by a
    * key-allowlist JSON reviver and never retained or parsed for credentials.
+   * Mutually exclusive with `loopbackRequests`.
    */
   stdioRpcRequests?: readonly RefreshDelegateRpcRequest[];
+  /**
+   * Optional fixed, code-declared requests for the vendor's own loopback
+   * server mode (`kimi server --json --port 0`), used where the stdio daemon
+   * bridge cannot run - on Windows the daemon's AF_UNIX socket listen can be
+   * refused machine-wide, and the vendor only reports that failure after
+   * ~30s, past any reasonable wait budget. The child prints one JSON ready
+   * line carrying its loopback `origin` and a run-scoped bearer `token`;
+   * quota-axi sends these requests to that origin in order and discards every
+   * response body. The token only ever authenticates quota-axi to the server
+   * the child itself started: it is held in memory for the run, never logged,
+   * reported, cached, or sent to any non-loopback origin.
+   * Mutually exclusive with `stdioRpcRequests`.
+   */
+  loopbackRequests?: readonly RefreshDelegateLoopbackRequest[];
 };
 
 export type DelegatedRefreshRun =
@@ -131,6 +156,11 @@ export async function runRefreshDelegate(
   return new Promise<DelegatedRefreshRun>((resolve) => {
     const rpcRequests = delegate.stdioRpcRequests;
     const useStdioRpc = Boolean(rpcRequests && rpcRequests.length > 0);
+    const loopbackRequests = delegate.loopbackRequests;
+    const useLoopback = Boolean(
+      !useStdioRpc && loopbackRequests && loopbackRequests.length > 0,
+    );
+    const deadline = Date.now() + delegate.waitBudgetMs;
     let child: ChildProcess;
     try {
       child = spawn(executable, [...delegate.args], {
@@ -138,10 +168,14 @@ export async function runRefreshDelegate(
         // or prompt exits instead of hanging) and no pipes. When fixed JSONL
         // RPC frames are declared, pipe only stdin/stdout and discard response
         // bodies through a key-allowlist reviver so vendor output is never a
-        // credential source.
+        // credential source. A loopback server child needs stdout only: its
+        // one ready line names the origin and run-scoped token for the fixed
+        // requests, and its stdin stays ignored.
         stdio: useStdioRpc
           ? ["pipe", "pipe", "ignore"]
-          : ["ignore", "ignore", "ignore"],
+          : useLoopback
+            ? ["ignore", "pipe", "ignore"]
+            : ["ignore", "ignore", "ignore"],
         // Its own process group, so a signal sent to quota-axi's group - the
         // Ctrl+C that quits a live `--tui` - cannot interrupt a token exchange.
         detached: true,
@@ -169,12 +203,15 @@ export async function runRefreshDelegate(
       (
         child.stdout as (NodeJS.ReadableStream & { unref?: () => void }) | null
       )?.unref?.();
+      // A loopback server whose ready line has not been accepted by now gets no shutdown request from a one-shot run.
       child.unref();
       settle({ status: "unconfirmed", error: REFRESH_TIMED_OUT });
     }, delegate.waitBudgetMs);
 
     if (useStdioRpc && rpcRequests) {
       driveStdioRpcSequence(child, rpcRequests);
+    } else if (useLoopback && loopbackRequests) {
+      driveLoopbackSequence(child, loopbackRequests, deadline);
     }
 
     child.on("error", () =>
@@ -218,8 +255,6 @@ function driveStdioRpcSequence(
     }
   };
 
-  let buffer = "";
-  let droppingOversizedLine = false;
   const handleLine = (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -246,6 +281,128 @@ function driveStdioRpcSequence(
     }
   };
 
+  readCappedLines(stdout, handleLine);
+
+  sendCurrent();
+}
+
+/**
+ * Drive the vendor's loopback server mode: wait for the child's one JSON
+ * ready line, then replay the declared requests against the loopback origin
+ * it names. Any HTTP response - any status - advances the sequence, exactly
+ * as any matching `http.res` envelope does on the stdio bridge, and a request
+ * that fails outright still advances it, so the vendor's own cleanup request
+ * (the shutdown) is always attempted; response bodies are cancelled unread.
+ * Every request but the last is aborted at the wait budget's deadline, and the
+ * last gets at least `LOOPBACK_CLEANUP_TIMEOUT_MS`, so no request outlives the
+ * budget by more than that. The child's `close` or the wait budget settles
+ * the run.
+ */
+function driveLoopbackSequence(
+  child: ChildProcess,
+  requests: readonly RefreshDelegateLoopbackRequest[],
+  deadline: number,
+): void {
+  const stdout = child.stdout;
+  if (!stdout) return;
+  stdout.on("error", () => {});
+
+  let started = false;
+  const handleLine = (line: string) => {
+    if (started) return;
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let envelope: { origin?: unknown; token?: unknown } | undefined;
+    try {
+      envelope = JSON.parse(trimmed, (key, value) =>
+        key === "" || key === "origin" || key === "token" ? value : undefined,
+      ) as { origin?: unknown; token?: unknown };
+    } catch {
+      return;
+    }
+    if (
+      typeof envelope?.origin !== "string" ||
+      typeof envelope.token !== "string" ||
+      envelope.token.length === 0 ||
+      !isLoopbackHttpOrigin(envelope.origin)
+    ) {
+      return;
+    }
+    started = true;
+    void sendLoopbackRequests(
+      { origin: envelope.origin, token: envelope.token },
+      requests,
+      deadline,
+    );
+  };
+
+  readCappedLines(stdout, handleLine);
+}
+
+/**
+ * The run-scoped bearer token may only ever go to the server that printed it.
+ * A ready line naming anything but a loopback HTTP origin is not the vendor's
+ * server mode, so nothing is sent and the run settles on `close` or timeout.
+ */
+function isLoopbackHttpOrigin(origin: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  return url.protocol === "http:" && url.hostname === "127.0.0.1";
+}
+
+const LOOPBACK_CLEANUP_TIMEOUT_MS = 2_000;
+
+async function sendLoopbackRequests(
+  ready: { origin: string; token: string },
+  requests: readonly RefreshDelegateLoopbackRequest[],
+  deadline: number,
+): Promise<void> {
+  const base = ready.origin.endsWith("/")
+    ? ready.origin.slice(0, -1)
+    : ready.origin;
+  for (const [index, request] of requests.entries()) {
+    const remainingMs = Math.max(0, deadline - Date.now());
+    const timeoutMs =
+      index === requests.length - 1
+        ? Math.max(remainingMs, LOOPBACK_CLEANUP_TIMEOUT_MS)
+        : remainingMs;
+    try {
+      // Direct fetch on purpose: the shared provider transport honours proxy
+      // environment variables, and a proxied loopback call would carry the
+      // run-scoped token off this machine.
+      const response = await fetch(`${base}${request.path}`, {
+        method: request.method,
+        headers: { authorization: `Bearer ${ready.token}` },
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      await response.body?.cancel().catch(() => undefined);
+    } catch {
+      // A failed request never stops the sequence: the requests after it are
+      // the vendor's own cleanup (the shutdown), and a server that failed to
+      // answer one call may still answer the next. `close` or the wait budget
+      // settles the run either way, and a request aborted at the deadline
+      // still lets the shutdown reach the server, without signalling the vendor.
+      continue;
+    }
+  }
+}
+
+/**
+ * Emit each stdout line under the shared size cap. An oversized line is
+ * dropped whole; the reader keeps going so a late well-formed line can still
+ * arrive.
+ */
+function readCappedLines(
+  stdout: NodeJS.ReadableStream,
+  onLine: (line: string) => void,
+): void {
+  let buffer = "";
+  let droppingOversizedLine = false;
   stdout.setEncoding("utf8");
   stdout.on("data", (chunk: string) => {
     let remaining = chunk;
@@ -273,11 +430,9 @@ function driveStdioRpcSequence(
       }
       const line = buffer + segment;
       buffer = "";
-      handleLine(line);
+      onLine(line);
     }
   });
-
-  sendCurrent();
 }
 
 /**

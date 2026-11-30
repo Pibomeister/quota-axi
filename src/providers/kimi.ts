@@ -84,16 +84,42 @@ const USER_AGENT = `quota-axi/${VERSION}`;
 function kimiCliRefreshDelegate(
   codeHome: string,
   waitBudgetMs: number,
+  platform: NodeJS.Platform,
 ): RefreshDelegate {
-  return {
+  const shared = {
     source: "kimi-cli-refresh",
     command: "kimi",
-    args: ["server", "ensure-daemon"],
     waitBudgetMs,
     env: {
       KIMI_CODE_HOME: codeHome,
       KIMI_CODE_MODEL_CATALOG_REFRESH_ON_START: "0",
     },
+  };
+  /**
+   * The ensure-daemon stdio bridge needs the daemon's AF_UNIX socket, and an
+   * AF_UNIX listen can be refused machine-wide on Windows (observed on Kimi
+   * CLI 2.7.3: `listen EACCES ... daemon.sock` for every bind, from two
+   * independent runtimes, with the afunix driver running). The daemon then
+   * never starts, and ensure-daemon only reports its `start_timeout` after
+   * ~30 seconds - past the wait budget below - so the run could only ever
+   * end as `refresh_timed_out`. The vendor's own loopback server mode serves
+   * the same rotation-owning route over 127.0.0.1 with a run-scoped bearer
+   * token instead of a socket, so the exchange stays entirely the vendor's
+   * on either transport.
+   */
+  if (platform === "win32") {
+    return {
+      ...shared,
+      args: ["server", "--json", "--port", "0"],
+      loopbackRequests: [
+        { method: "GET", path: "/api/v1/oauth/usage" },
+        { method: "POST", path: "/api/v1/shutdown?if_idle=true" },
+      ],
+    };
+  }
+  return {
+    ...shared,
+    args: ["server", "ensure-daemon"],
     stdioRpcRequests: [
       { id: "1", method: "GET", path: "/api/v1/oauth/usage" },
       { id: "2", method: "POST", path: "/api/v1/shutdown?if_idle=true" },
@@ -138,6 +164,7 @@ type KimiDependencies = {
   ) => Promise<DelegatedRefreshRun>;
   now: () => number;
   deadlineMs: number;
+  platform: NodeJS.Platform;
 };
 
 type KimiFailureOptions = {
@@ -179,6 +206,7 @@ export function createKimiAdapter(
     runRefreshDelegate: (delegate) => runRefreshDelegate(delegate),
     now: Date.now,
     deadlineMs: OPERATION_DEADLINE_MS,
+    platform: process.platform,
     ...overrides,
   };
   let inFlight: Promise<ProviderQuota> | undefined;
@@ -494,6 +522,7 @@ async function acquireKimiQuota(
                     deadlineAt - performance.now(),
                   ),
                 ),
+                dependencies.platform,
               );
               const run = await waitForDeadline(
                 dependencies.runRefreshDelegate(delegate),

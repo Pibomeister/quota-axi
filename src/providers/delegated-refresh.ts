@@ -203,6 +203,7 @@ export async function runRefreshDelegate(
       (
         child.stdout as (NodeJS.ReadableStream & { unref?: () => void }) | null
       )?.unref?.();
+      // A loopback server whose ready line has not been accepted by now gets no shutdown request from a one-shot run.
       child.unref();
       settle({ status: "unconfirmed", error: REFRESH_TIMED_OUT });
     }, delegate.waitBudgetMs);

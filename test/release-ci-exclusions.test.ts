@@ -572,18 +572,17 @@ describe("generated-files guard upstream-sync exemption", () => {
       "package.json",
     ]);
 
-    // The upstream comparison is anonymous: no secret is referenced and the
-    // checkout token is not left in git config for the upstream fetch.
-    expect(readFileSync(guardPath, "utf8")).not.toMatch(/secrets\./);
+    // The upstream comparison is anonymous: the checkout token is not left in
+    // git config, and the step's environment names the public upstream and
+    // nothing else beyond the PR SHAs. The check-script tests below run that
+    // script with no token at all and show content alone decides the exemption.
     expect(checkout.uses).toBe("actions/checkout@v4");
     expect(checkout.with?.["persist-credentials"]).toBe(false);
-    expect(check.env?.UPSTREAM_URL).toBe(upstreamUrl);
-    // Exemption is decided by content alone, never by commit author or message.
-    const run = String(check.run);
-    expect(run).toMatch(/cmp -s/);
-    expect(run).not.toMatch(
-      /git log|%an|%ae|commit\.author|head_commit|user\.login/,
-    );
+    expect(check.env).toEqual({
+      BASE_SHA: "${{ github.event.pull_request.base.sha }}",
+      HEAD_SHA: "${{ github.event.pull_request.head.sha }}",
+      UPSTREAM_URL: upstreamUrl,
+    });
   });
 
   describe("check script", () => {
@@ -687,6 +686,29 @@ describe("generated-files guard upstream-sync exemption", () => {
       expect(result.status).toBe(1);
       expect(result.stderr).toContain(`${guardFailureMessage} CHANGELOG.md`);
       expect(result.stderr).toContain("Do not hand-edit them.");
+    });
+
+    it("ignores a forged release-please author and message", () => {
+      const { pr, base, upstreamUrl: url } = setup();
+      writeFileSync(join(pr, "CHANGELOG.md"), "# Changelog\n\n## 2.0.0\n");
+      git(pr, "add", "CHANGELOG.md");
+      git(
+        pr,
+        "-c",
+        "user.name=github-actions[bot]",
+        "-c",
+        "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+        "commit",
+        "-q",
+        "--author",
+        "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>",
+        "-m",
+        "chore(main): release 2.0.0",
+      );
+      const head = git(pr, "rev-parse", "HEAD");
+      const result = runGuard(pr, base, head, url);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`${guardFailureMessage} CHANGELOG.md`);
     });
 
     it("fails a near-copy that differs only in trailing bytes", () => {

@@ -56,12 +56,12 @@ export const MUSE_API_KEY_SOURCE = "env:META_API_KEY";
 
 /**
  * Ownership-stability order. The Muse CLI's own sign-in store comes first -
- * the token in its `auth.json` on Linux, then the macOS Keychain item that
+ * the token in its `auth.json` when file-stored, then the macOS Keychain item that
  * `storage: "keychain"` records point to - because it is the credential the
  * CLI itself sends to the key endpoint at startup, so it names the
  * subscription a live Muse session draws on. `META_API_KEY` is the explicitly
  * exported alternative and is consulted only when the CLI's store is absent or
- * its token is rejected.
+ * its token is rejected. A usable file token skips Keychain entirely.
  */
 export const MUSE_SOURCE_ORDER = [
   MUSE_AUTH_FILE_SOURCE,
@@ -243,8 +243,8 @@ export function createMuseAuthFileSource(
 
 /**
  * The macOS Keychain item the Muse CLI's `storage: "keychain"` records point
- * to. Presence is free; the value read is gated by `--allow-keychain-prompt`
- * or the recorded grant marker, like the Claude and Cursor CLI sources.
+ * to. Presence is free; each value read requires `--allow-keychain-prompt`
+ * on that call. Legacy grant markers never authorize a read.
  */
 export function createMuseKeychainSource(): MuseCredentialSource {
   return {
@@ -325,12 +325,26 @@ async function inspectAuth(
   options: ProviderOptions,
 ): Promise<AuthProviderReport> {
   const sources: AuthSourceReport[] = [];
+  let fileCredentialResolved = false;
   for (const source of dependencies.sources) {
+    if (fileCredentialResolved && source.name === MUSE_KEYCHAIN_SOURCE) {
+      sources.push({
+        source: source.name,
+        path: safeLocation(source),
+        status: "skipped",
+      });
+      continue;
+    }
     const resolution = await resolveSource(
       source,
       options,
       !options.allowKeychainPrompt,
     );
+    if (
+      source.name === MUSE_AUTH_FILE_SOURCE &&
+      resolution.status === "resolved"
+    )
+      fileCredentialResolved = true;
     const path = safeLocation(source);
     sources.push({
       source: source.name,
@@ -370,10 +384,21 @@ async function acquireMuseQuota(
   const candidates: CredentialCandidate<MuseCandidate>[] = [];
   let localError: string | undefined;
   let skippedCredentialError: string | undefined;
+  let fileCredentialResolved = false;
 
   for (const source of dependencies.sources) {
+    // A file-stored credential owns this CLI login. Do not touch Keychain,
+    // even with prompt opt-in or if the vendor later rejects the file token.
+    if (fileCredentialResolved && source.name === MUSE_KEYCHAIN_SOURCE) {
+      localAttempts.set(source.name, {
+        source: source.name,
+        status: "skipped",
+      });
+      continue;
+    }
     const resolution = await resolveSource(source, options);
     if (resolution.status === "resolved") {
+      if (source.name === MUSE_AUTH_FILE_SOURCE) fileCredentialResolved = true;
       candidates.push({
         source: source.name,
         localState: "valid",

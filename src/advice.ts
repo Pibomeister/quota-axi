@@ -445,6 +445,8 @@ function hasGrokTokenRefreshAdvice(provider: ProviderQuota): boolean {
 }
 
 function keychainAccessHelpLine(provider: ProviderQuota): string {
+  if (provider.provider === "muse")
+    return `Tell your user: Muse Keychain access requires \`${keychainAccessRemedy(provider)}\` on each call. A file-stored Muse access token lets quota-axi skip Keychain entirely.`;
   const subject = claudeSiblingLocator(provider)
     ? `live quota for the Claude account ${provider.accountKey ?? "default"}`
     : `${provider.provider}'s live quota`;

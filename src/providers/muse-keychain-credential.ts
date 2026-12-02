@@ -1,9 +1,3 @@
-import { chmodSync, existsSync, renameSync, writeFileSync } from "node:fs";
-import {
-  ensurePrivateParent,
-  museKeychainAccessMarkerPath,
-} from "../lib/fs.js";
-import { traceInput } from "../lib/input-trace.js";
 import { execFileText } from "../lib/process.js";
 import { usableLiteralSecret } from "../lib/secret.js";
 import type { ProviderOptions } from "../types.js";
@@ -21,13 +15,10 @@ import type { ProviderOptions } from "../types.js";
  * drops every other key while the value is parsed, so the minted API key
  * never reaches an object, an error, or any output. A sibling `refresh_token`
  * is checked for presence only. The value read follows the same
- * `--allow-keychain-prompt` gate as the Claude and Cursor CLI Keychain
- * sources: a plain quota call checks item presence only (no `-w`, never
- * prompts), and a successful value read records a non-secret marker so later
- * plain quota calls may reuse the existing grant. `auth` passes
- * `presenceOnly` when the flag is off so that leftover marker never triggers
- * a value read: the report only emits status, and the bundle carries the
- * minted API key.
+ * `--allow-keychain-prompt` gate on every call: a plain quota call checks
+ * item presence only (no `-w`, never prompts). Legacy grant markers are
+ * ignored, and successful reads do not write one. `auth` also passes
+ * `presenceOnly` when the flag is off.
  */
 export const MUSE_KEYCHAIN_SOURCE = "cli-keychain";
 export const MUSE_KEYCHAIN_SERVICE = "ai.meta.dev.credentials";
@@ -89,7 +80,7 @@ export async function readMuseKeychainCredential(
   if (!isMuseKeychainSourceSupported()) return { status: "absent" };
   const presence = await museKeychainItemPresence();
   if (presence === "missing") return { status: "absent" };
-  if (presenceOnly || !(options.allowKeychainPrompt || hasAccessMarker())) {
+  if (presenceOnly || options.allowKeychainPrompt !== true) {
     return {
       status: "skipped",
       error:
@@ -124,7 +115,6 @@ export async function readMuseKeychainCredential(
           : "keychain_access_denied",
     };
   }
-  writeAccessMarkerBestEffort();
 
   let bundle: unknown;
   try {
@@ -148,33 +138,6 @@ export async function readMuseKeychainCredential(
     credential,
     refreshable: record !== undefined && Object.hasOwn(record, "refresh_token"),
   };
-}
-
-function hasAccessMarker(): boolean {
-  const marker = museKeychainAccessMarkerPath(
-    MUSE_KEYCHAIN_SERVICE,
-    MUSE_KEYCHAIN_ACCOUNT,
-  );
-  traceInput(marker);
-  return existsSync(marker);
-}
-
-function writeAccessMarkerBestEffort(): void {
-  try {
-    const file = museKeychainAccessMarkerPath(
-      MUSE_KEYCHAIN_SERVICE,
-      MUSE_KEYCHAIN_ACCOUNT,
-    );
-    if (existsSync(file)) return;
-    ensurePrivateParent(file);
-    const temp = `${file}.${process.pid}.tmp`;
-    writeFileSync(temp, "granted\n", { mode: 0o600 });
-    chmodSync(temp, 0o600);
-    renameSync(temp, file);
-    chmodSync(file, 0o600);
-  } catch {
-    return;
-  }
 }
 
 function isKeychainItemNotFound(error: unknown): boolean {

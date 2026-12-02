@@ -229,10 +229,11 @@ describe("built CLI stale cache fallback bound", () => {
   let uncached: ReturnType<typeof spawnSync>;
   let uncachedReport: Record<Provider, ProviderQuota>;
 
+  // Allow the CLI's 30 s subprocess budget plus setup overhead on busy hosts.
   beforeAll(() => {
     uncached = fixture()("--json", "--full");
     uncachedReport = report(String(uncached.stdout));
-  });
+  }, 35_000);
 
   it("fails each transient read without a cache", () => {
     expect(uncached.status).toBe(1);

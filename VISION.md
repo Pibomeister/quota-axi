@@ -55,7 +55,8 @@ A deviation from prior behavior is named as a decision in the change that makes 
 ## Consent at the credential boundary
 
 Reading a secret the user has not offered requires the user's permission first.
-The macOS Keychain is never read for a value on a plain call, `--allow-keychain-prompt` is the one-time bootstrap, and a non-secret hashed marker records the grant.
+The macOS Keychain is never read for a value on a plain call.
+Current per-provider consent and grant reuse rules are documented in [README Provider notes](README.md#provider-notes).
 Keychain reads are pinned to the current account rather than an ambiguous service-wide query.
 When a read is blocked, the report says so with a structured reason and a runnable remedy instead of reporting the user as signed out.
 

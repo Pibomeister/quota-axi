@@ -1,4 +1,10 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -29,6 +35,8 @@ const KEY_RESPONSE = {
 
 const originalEnv = {
   XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
+  XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+  META_API_KEY: process.env.META_API_KEY,
 };
 let directory: string;
 
@@ -36,6 +44,8 @@ beforeEach(() => {
   vi.resetModules();
   directory = mkdtempSync(join(tmpdir(), "quota-axi-muse-keychain-"));
   process.env.XDG_CACHE_HOME = join(directory, "cache");
+  process.env.XDG_CONFIG_HOME = join(directory, "config");
+  delete process.env.META_API_KEY;
   // The Keychain source is macOS-only; pin the platform so the suite behaves
   // the same on Linux CI.
   const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
@@ -223,33 +233,117 @@ describe("Muse Keychain credential source", () => {
     expect(calls.every((call) => !call.args.includes("-w"))).toBe(true);
   });
 
-  it("a recorded grant marker lets a plain call read the value", async () => {
-    mockSecurity({ bundle: bundle() });
-    const muse = await museModule();
+  it.each([false, undefined])(
+    "a recorded grant marker never permits a plain value read (opt-in %s)",
+    async (allowKeychainPrompt) => {
+      const { calls } = mockSecurity({ bundle: bundle() });
+      const muse = await museModule();
+      const { museKeychainAccessMarkerPath } =
+        await import("../../src/lib/fs.js");
+      const marker = museKeychainAccessMarkerPath(
+        "ai.meta.dev.credentials",
+        "meta",
+      );
+      mkdirSync(dirname(marker), { recursive: true });
+      writeFileSync(marker, "granted\n", { mode: 0o600 });
+
+      const adapter = muse.createMuseAdapter({
+        sources: [muse.createMuseKeychainSource()],
+        fetch: sequentialFetch([jsonResponse(KEY_RESPONSE)]) as typeof fetch,
+        readCachedProvider: () => undefined,
+        deleteCachedProvider: () => undefined,
+        ledger: {
+          recent: () => undefined,
+          record: () => undefined,
+          claim: () => ({ kind: "claimed" as const }),
+        },
+        now: () => NOW,
+      });
+      const report = await adapter.fetchQuota({
+        refreshCredentials: false,
+        allowKeychainPrompt,
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls.every((call) => !call.args.includes("-w"))).toBe(true);
+      expect(report.state.error).toBe("keychain_prompt_required");
+    },
+  );
+
+  it("an explicit value read does not write a marker or authorize the next call", async () => {
+    const { adapter, calls } = await keychainAdapter({ bundle: bundle() });
     const { museKeychainAccessMarkerPath } =
       await import("../../src/lib/fs.js");
-    const marker = museKeychainAccessMarkerPath(
-      "ai.meta.dev.credentials",
-      "meta",
+    expect((await adapter.fetchQuota(PROMPT_OPTIONS)).state.status).toBe(
+      "fresh",
     );
-    mkdirSync(dirname(marker), { recursive: true });
-    writeFileSync(marker, "granted\n", { mode: 0o600 });
-
-    const adapter = muse.createMuseAdapter({
-      sources: [muse.createMuseKeychainSource()],
-      fetch: sequentialFetch([jsonResponse(KEY_RESPONSE)]) as typeof fetch,
-      readCachedProvider: () => undefined,
-      deleteCachedProvider: () => undefined,
-      ledger: {
-        recent: () => undefined,
-        record: () => undefined,
-        claim: () => ({ kind: "claimed" as const }),
-      },
-      now: () => NOW,
-    });
-    const report = await adapter.fetchQuota(OPTIONS);
-    expect(report.state.status).toBe("fresh");
+    expect(
+      existsSync(
+        museKeychainAccessMarkerPath("ai.meta.dev.credentials", "meta"),
+      ),
+    ).toBe(false);
+    calls.length = 0;
+    expect((await adapter.fetchQuota(OPTIONS)).state.error).toBe(
+      "keychain_prompt_required",
+    );
+    expect(calls.every((call) => !call.args.includes("-w"))).toBe(true);
   });
+
+  it.each([
+    { allowKeychainPrompt: false, status: 200 },
+    { allowKeychainPrompt: true, status: 200 },
+    { allowKeychainPrompt: false, status: 401 },
+    { allowKeychainPrompt: true, status: 401 },
+  ])(
+    "a file-stored token bypasses Keychain for quota and auth (opt-in $allowKeychainPrompt, HTTP $status)",
+    async ({ allowKeychainPrompt, status }) => {
+      const { calls } = mockSecurity({ bundle: bundle() });
+      const muse = await museModule();
+      const store = muse.museAuthFilePath();
+      mkdirSync(dirname(store), { recursive: true });
+      writeFileSync(
+        store,
+        JSON.stringify({
+          providers: {
+            meta: {
+              mechanism: "oauth",
+              storage: "file",
+              access_token: ACCESS_TOKEN,
+            },
+          },
+        }),
+      );
+      const fetchMock = sequentialFetch([jsonResponse(KEY_RESPONSE, status)]);
+      const adapter = muse.createMuseAdapter({
+        fetch: fetchMock as typeof fetch,
+        readCachedProvider: () => undefined,
+        deleteCachedProvider: () => undefined,
+        ledger: {
+          recent: () => undefined,
+          record: () => undefined,
+          claim: () => ({ kind: "claimed" as const }),
+        },
+        now: () => NOW,
+      });
+      const options = { refreshCredentials: false, allowKeychainPrompt };
+      const report = await adapter.fetchQuota(options);
+      expect(report.state.status).toBe(
+        status === 200 ? "fresh" : "auth_required",
+      );
+      expect(report.windows.map((window) => window.id)).toEqual([
+        ...(status === 200 ? ["five_hour", "weekly"] : []),
+      ]);
+      expect(report.attempts?.[0]).toMatchObject({
+        source: muse.MUSE_AUTH_FILE_SOURCE,
+        status: status === 200 ? "success" : "failed",
+      });
+      expect((await adapter.inspectAuth(options)).sources[0]).toMatchObject({
+        source: muse.MUSE_AUTH_FILE_SOURCE,
+        status: "available",
+      });
+      expect(calls).toEqual([]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("a missing item resolves absent, so a pointer-only auth.json still ends at sign-in required", async () => {
     const fetchMock = sequentialFetch([jsonResponse(KEY_RESPONSE)]);
@@ -432,6 +526,9 @@ describe("Muse Keychain credential source", () => {
     expect(advised.state.reason).toBe("keychain_access_required");
     expect(advised.state.remedyCommand).toBe(
       "quota-axi --allow-keychain-prompt",
+    );
+    expect(annotated.help).toContain(
+      "Tell your user: Muse Keychain access requires `quota-axi --allow-keychain-prompt` on each call. A file-stored Muse access token lets quota-axi skip Keychain entirely.",
     );
   });
 });

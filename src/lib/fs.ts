@@ -150,7 +150,7 @@ export function copilotCliKeychainAccessMarkerPath(
   return join(cacheDirPath(), `copilot-cli-keychain-access-granted-${suffix}`);
 }
 
-/** Non-secret proof scoped to the exact Muse Keychain service and account. */
+/** Legacy Muse marker path, retained to identify old files; never grants access. */
 export function museKeychainAccessMarkerPath(
   service: string,
   account: string,

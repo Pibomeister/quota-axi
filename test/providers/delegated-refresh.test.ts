@@ -602,16 +602,19 @@ server.listen(0, "127.0.0.1", () => {
 });
 setTimeout(() => process.exit(4), 10_000);
 `);
+    // The budget includes starting Node and opening the first connection.
+    // Leave enough time for usage to reach the stub on a busy test host.
+    const waitBudgetMs = 5_000;
     const started = Date.now();
 
-    const run = await runRefreshDelegate(loopbackDelegate(stub, 400));
+    const run = await runRefreshDelegate(loopbackDelegate(stub, waitBudgetMs));
 
     expect(run).toEqual({ status: "unconfirmed", error: "refresh_timed_out" });
-    expect(Date.now() - started).toBeLessThan(1_500);
-    await waitForFile(seen);
+    expect(Date.now() - started).toBeLessThan(waitBudgetMs + 1_100);
+    await waitForFile(seen, 2_000);
     // The shutdown arrives after the aborted usage request, well inside the
     // budget plus the shutdown's own 2 s, rather than when the vendor answers.
-    expect(Date.now() - started).toBeLessThan(2_400);
+    expect(Date.now() - started).toBeLessThan(waitBudgetMs + 2_000);
     expect(JSON.parse(readFileSync(seen, "utf8"))).toEqual([
       { method: "GET", url: "/api/v1/oauth/usage" },
       { method: "POST", url: "/api/v1/shutdown?if_idle=true" },

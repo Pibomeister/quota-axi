@@ -749,7 +749,8 @@ function normalizeQuotaSummaryBucket(
     label,
     kind: windowKind.kind,
     resetsAt:
-      parseEpochOrIso(bucket.resetTime) ?? parseEpochOrIso(bucket.reset_time),
+      parseAgyResetTime(bucket.resetTime) ??
+      parseAgyResetTime(bucket.reset_time),
     resetText: stringValue(bucket.description),
   };
   if (windowKind.windowSeconds !== undefined) {
@@ -791,8 +792,8 @@ function normalizeModelConfigWindow(raw: unknown): QuotaWindow | undefined {
     label,
     kind: "model",
     resetsAt:
-      parseEpochOrIso(quotaInfo.resetTime) ??
-      parseEpochOrIso(quotaInfo.reset_time),
+      parseAgyResetTime(quotaInfo.resetTime) ??
+      parseAgyResetTime(quotaInfo.reset_time),
   };
   if (remaining !== undefined) {
     const percentUsed = clampPercent((1 - clampFraction(remaining)) * 100);
@@ -802,6 +803,34 @@ function normalizeModelConfigWindow(raw: unknown): QuotaWindow | undefined {
   return result.percentUsed === undefined && !result.resetsAt
     ? undefined
     : result;
+}
+
+/**
+ * Normalize an Antigravity reset timestamp while omitting zero and pre-epoch
+ * sentinels (`0`, `"0"`, `"1970-01-01T00:00:00Z"`, `"0001-01-01T00:00:00Z"`).
+ * Antigravity emits the protobuf/Go zero timestamp on untriggered rolling
+ * buckets rather than an elapsed 1970 deadline; malformed non-date strings
+ * still pass through so downstream cycle resolution fails closed.
+ */
+function parseAgyResetTime(value: unknown): string | undefined {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return undefined;
+    const date = new Date(value * 1000);
+    const time = date.getTime();
+    return !Number.isNaN(time) && time > 0 ? date.toISOString() : undefined;
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    const trimmed = value.trim();
+    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
+      return parseAgyResetTime(Number(trimmed));
+    }
+    const parsed = parseEpochOrIso(trimmed);
+    if (!parsed) return undefined;
+    const time = Date.parse(parsed);
+    if (!Number.isNaN(time) && time <= 0) return undefined;
+    return parsed;
+  }
+  return undefined;
 }
 
 function quotaSummaryPayload(

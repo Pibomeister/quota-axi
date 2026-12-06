@@ -20,6 +20,7 @@ import {
   currentUserProcessListArgs,
   type ExecFileTextOptions,
 } from "../../src/lib/process.js";
+import { parseEpochOrIso } from "../../src/lib/time.js";
 import { readCachedProvider, writeCachedProviders } from "../../src/cache.js";
 import {
   agyAdapter,
@@ -299,6 +300,78 @@ agy 101 test 9u IPv4 0x2 0t0 TCP 127.0.0.1:64441 (LISTEN)
         extensionPort: 56512,
       },
     ]);
+  });
+
+  it("omits zero and pre-epoch reset sentinels at the Antigravity boundary without changing shared parseEpochOrIso", () => {
+    expect(parseEpochOrIso(0)).toBe("1970-01-01T00:00:00.000Z");
+    for (const sentinel of [
+      0,
+      -1,
+      "0",
+      "-1",
+      1e20,
+      "1970-01-01T00:00:00Z",
+      "1970-01-01T00:00:00.000Z",
+      "1970-01-01T00:00:00+00:00",
+      "1969-12-31T18:00:00-06:00",
+      "0001-01-01T00:00:00Z",
+    ]) {
+      const summary = normalizeAgyQuotaSummary({
+        groups: [
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              {
+                id: "3p-5h",
+                window: "5h",
+                remaining_fraction: 1,
+                reset_time: sentinel,
+              },
+            ],
+          },
+        ],
+      });
+      expect(summary?.windows[0]?.resetsAt).toBeUndefined();
+
+      const userStatus = normalizeAgyUserStatus({
+        userStatus: {
+          cascadeModelConfigData: {
+            clientModelConfigs: [
+              {
+                label: "Claude Sonnet Fixture",
+                modelOrAlias: { model: "MODEL_FIXTURE_CLAUDE_SONNET" },
+                quotaInfo: { remainingFraction: 1, resetTime: sentinel },
+              },
+            ],
+          },
+        },
+      });
+      expect(userStatus?.windows[0]?.resetsAt).toBeUndefined();
+    }
+
+    const validEpoch = normalizeAgyQuotaSummary({
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            {
+              id: "gemini-5h",
+              window: "5h",
+              remaining_fraction: 0.98,
+              reset_time: "1790000000",
+            },
+            {
+              id: "gemini-weekly",
+              window: "weekly",
+              remaining_fraction: 1,
+              reset_time: "not-a-date",
+            },
+          ],
+        },
+      ],
+    });
+    expect(validEpoch?.windows[0]?.resetsAt).toBe("2026-09-21T14:13:20.000Z");
+    expect(validEpoch?.windows[1]?.resetsAt).toBe("not-a-date");
   });
 });
 
@@ -1150,6 +1223,153 @@ exec node "$0-cli.js" "$@"
 
     expect(result.state.status).toBe("stale");
     expect(result.state.stale).toBe(true);
+  });
+
+  it("keeps live reading fresh when an untriggered bucket reports a zero-epoch reset", async () => {
+    const generatedAt = "2026-12-06T03:06:11.227Z";
+    for (const zeroReset of [
+      "1970-01-01T00:00:00Z",
+      "1970-01-01T00:00:00.000Z",
+      "0001-01-01T00:00:00Z",
+      0,
+      "0",
+    ]) {
+      const fetched = await fetchQuotaWithRuntime(
+        runtimeWith({
+          ps: "",
+          cliQuota: JSON.stringify({
+            status: "SUCCESS",
+            command: {
+              name: "quota",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [
+                      {
+                        id: "gemini-5h",
+                        window: "5h",
+                        remaining_fraction: 0.98,
+                        reset_time: "2026-12-06T03:32:26Z",
+                      },
+                      {
+                        id: "gemini-weekly",
+                        window: "weekly",
+                        remaining_fraction: 1,
+                        reset_time: "2026-12-12T22:32:26Z",
+                      },
+                    ],
+                  },
+                  {
+                    name: "Claude and GPT models",
+                    buckets: [
+                      {
+                        id: "3p-5h",
+                        window: "5h",
+                        remaining_fraction: 1,
+                        reset_time: zeroReset,
+                      },
+                      {
+                        id: "3p-weekly",
+                        window: "weekly",
+                        remaining_fraction: 0.33,
+                        reset_time: "2026-12-06T03:50:57Z",
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+        }),
+      );
+
+      const result = withQuotaSemantics(fetched, generatedAt);
+
+      expect(result.state.status).toBe("fresh");
+      expect(result.state.stale).toBe(false);
+      const claudeFiveHour = result.windows.find(
+        ({ id }) => id === "claude_gpt_5h",
+      );
+      expect(claudeFiveHour?.resetsAt).toBeUndefined();
+      expect(claudeFiveHour?.pace).toEqual({
+        status: "unknown",
+        reason: "missing_cycle",
+      });
+      expect(result.quotaSemantics?.effectiveAvailability).toMatchObject([
+        {
+          scope: "gemini",
+          status: "known",
+          effectivePercentRemaining: 98,
+          runway: { status: "through_reset" },
+          selection: { status: "known" },
+        },
+        {
+          scope: "claude_gpt",
+          status: "known",
+          effectivePercentRemaining: 33,
+          limitingWindowIds: ["claude_gpt_weekly"],
+          runway: { status: "through_reset" },
+          selection: { status: "known" },
+        },
+      ]);
+    }
+  });
+
+  it("fails runway and selection closed when a nonzero-use bucket reports a zero-epoch reset", async () => {
+    const generatedAt = "2026-12-06T03:06:11.227Z";
+    const fetched = await fetchQuotaWithRuntime(
+      runtimeWith({
+        ps: "",
+        cliQuota: JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "quota",
+            data: {
+              groups: [
+                {
+                  name: "Claude and GPT models",
+                  buckets: [
+                    {
+                      id: "3p-5h",
+                      window: "5h",
+                      remaining_fraction: 0.5,
+                      reset_time: "1970-01-01T00:00:00Z",
+                    },
+                    {
+                      id: "3p-weekly",
+                      window: "weekly",
+                      remaining_fraction: 0.33,
+                      reset_time: "2026-12-06T03:50:57Z",
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+      }),
+    );
+
+    const result = withQuotaSemantics(fetched, generatedAt);
+
+    expect(result.state.status).toBe("fresh");
+    expect(result.state.stale).toBe(false);
+    expect(result.quotaSemantics?.effectiveAvailability).toMatchObject([
+      {
+        scope: "claude_gpt",
+        status: "known",
+        effectivePercentRemaining: 33,
+        runway: {
+          status: "unknown",
+          unmeasurableWindowIds: ["claude_gpt_5h"],
+        },
+        selection: {
+          status: "unknown",
+          unmeasurableWindowIds: ["claude_gpt_5h"],
+        },
+      },
+    ]);
   });
 });
 

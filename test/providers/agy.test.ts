@@ -20,7 +20,6 @@ import {
   currentUserProcessListArgs,
   type ExecFileTextOptions,
 } from "../../src/lib/process.js";
-import { parseEpochOrIso } from "../../src/lib/time.js";
 import { readCachedProvider, writeCachedProviders } from "../../src/cache.js";
 import {
   agyAdapter,
@@ -302,20 +301,22 @@ agy 101 test 9u IPv4 0x2 0t0 TCP 127.0.0.1:64441 (LISTEN)
     ]);
   });
 
-  it("omits zero and pre-epoch reset sentinels at the Antigravity boundary without changing shared parseEpochOrIso", () => {
-    expect(parseEpochOrIso(0)).toBe("1970-01-01T00:00:00.000Z");
-    for (const sentinel of [
-      0,
-      -1,
-      "0",
-      "-1",
-      1e20,
-      "1970-01-01T00:00:00Z",
-      "1970-01-01T00:00:00.000Z",
-      "1970-01-01T00:00:00+00:00",
-      "1969-12-31T18:00:00-06:00",
-      "0001-01-01T00:00:00Z",
-    ]) {
+  it.each([
+    [1, 0, undefined],
+    [1, "0", undefined],
+    [1, "1970-01-01T00:00:00Z", undefined],
+    [1, "1969-12-31T18:00:00-06:00", undefined],
+    [0.999, "1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000Z"],
+    [1.01, "1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000Z"],
+    [undefined, 0, "1970-01-01T00:00:00.000Z"],
+    [1, -1, "1969-12-31T23:59:59.000Z"],
+    [1, "1969-12-31T23:59:59Z", "1969-12-31T23:59:59.000Z"],
+    [1, "0001-01-01T00:00:00Z", "0001-01-01T00:00:00.000Z"],
+    [1, "1790000000", "1790000000"],
+    [1, "not-a-date", "not-a-date"],
+  ])(
+    "normalizes Antigravity reset evidence for fraction %s and reset %s",
+    (fraction, reset, expected) => {
       const summary = normalizeAgyQuotaSummary({
         groups: [
           {
@@ -324,14 +325,15 @@ agy 101 test 9u IPv4 0x2 0t0 TCP 127.0.0.1:64441 (LISTEN)
               {
                 id: "3p-5h",
                 window: "5h",
-                remaining_fraction: 1,
-                reset_time: sentinel,
+                remaining_fraction: fraction,
+                reset_time: reset,
               },
             ],
           },
         ],
       });
-      expect(summary?.windows[0]?.resetsAt).toBeUndefined();
+      expect(summary?.windows).toHaveLength(1);
+      expect(summary?.windows[0]?.resetsAt).toBe(expected);
 
       const userStatus = normalizeAgyUserStatus({
         userStatus: {
@@ -340,39 +342,19 @@ agy 101 test 9u IPv4 0x2 0t0 TCP 127.0.0.1:64441 (LISTEN)
               {
                 label: "Claude Sonnet Fixture",
                 modelOrAlias: { model: "MODEL_FIXTURE_CLAUDE_SONNET" },
-                quotaInfo: { remainingFraction: 1, resetTime: sentinel },
+                quotaInfo: {
+                  remaining: { case: "remainingFraction", value: fraction },
+                  resetTime: reset,
+                },
               },
             ],
           },
         },
       });
-      expect(userStatus?.windows[0]?.resetsAt).toBeUndefined();
-    }
-
-    const validEpoch = normalizeAgyQuotaSummary({
-      groups: [
-        {
-          name: "Gemini Models",
-          buckets: [
-            {
-              id: "gemini-5h",
-              window: "5h",
-              remaining_fraction: 0.98,
-              reset_time: "1790000000",
-            },
-            {
-              id: "gemini-weekly",
-              window: "weekly",
-              remaining_fraction: 1,
-              reset_time: "not-a-date",
-            },
-          ],
-        },
-      ],
-    });
-    expect(validEpoch?.windows[0]?.resetsAt).toBe("2026-09-21T14:13:20.000Z");
-    expect(validEpoch?.windows[1]?.resetsAt).toBe("not-a-date");
-  });
+      expect(userStatus?.windows).toHaveLength(1);
+      expect(userStatus?.windows[0]?.resetsAt).toBe(expected);
+    },
+  );
 });
 
 describe("Antigravity provider", () => {
@@ -1230,7 +1212,6 @@ exec node "$0-cli.js" "$@"
     for (const zeroReset of [
       "1970-01-01T00:00:00Z",
       "1970-01-01T00:00:00.000Z",
-      "0001-01-01T00:00:00Z",
       0,
       "0",
     ]) {
@@ -1353,23 +1334,19 @@ exec node "$0-cli.js" "$@"
 
     const result = withQuotaSemantics(fetched, generatedAt);
 
-    expect(result.state.status).toBe("fresh");
-    expect(result.state.stale).toBe(false);
+    expect(result.state.status).toBe("stale");
+    expect(result.state.stale).toBe(true);
     expect(result.quotaSemantics?.effectiveAvailability).toMatchObject([
       {
         scope: "claude_gpt",
-        status: "known",
-        effectivePercentRemaining: 33,
-        runway: {
-          status: "unknown",
-          unmeasurableWindowIds: ["claude_gpt_5h"],
-        },
-        selection: {
-          status: "unknown",
-          unmeasurableWindowIds: ["claude_gpt_5h"],
-        },
+        status: "unknown",
+        runway: { status: "unknown" },
+        selection: { status: "unknown" },
       },
     ]);
+    expect(
+      result.quotaSemantics?.effectiveAvailability[0]?.effectivePercentRemaining,
+    ).toBeUndefined();
   });
 });
 

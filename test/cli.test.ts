@@ -3418,8 +3418,8 @@ describe("Antigravity untriggered zero-epoch reset at CLI seam", () => {
                         {
                           id: "3p-5h",
                           window: "5h",
-                          remaining_fraction: 0.96,
-                          reset_time: "2026-12-06T08:18:01Z",
+                          remaining_fraction: 1,
+                          reset_time: "1970-01-01T00:00:00Z",
                         },
                         {
                           id: "3p-weekly",
@@ -3487,6 +3487,9 @@ describe("Antigravity untriggered zero-epoch reset at CLI seam", () => {
       "claude_gpt_5h",
       "claude_gpt_weekly",
     ]);
+    expect(
+      staleFallback?.windows.find(({ id }) => id === "claude_gpt_5h"),
+    ).toMatchObject({ percentRemaining: 100 });
 
     // When CLI is available after the reset and the idle rolled-over gemini_5h
     // bucket reports Unix-epoch reset_time, the live read stays fresh.

@@ -744,19 +744,19 @@ function normalizeQuotaSummaryBucket(
   const windowKind = agyWindowKind(bucket);
   const group = agyWindowGroup(groupName, bucketId);
   const label = `${group.label} ${windowKind.label}`;
+  const remaining = remainingFraction(bucket);
   const result: QuotaWindow = {
     id: `${group.id}_${windowKind.id}`,
     label,
     kind: windowKind.kind,
     resetsAt:
-      parseAgyResetTime(bucket.resetTime) ??
-      parseAgyResetTime(bucket.reset_time),
+      parseAgyResetTime(bucket.resetTime, remaining) ??
+      parseAgyResetTime(bucket.reset_time, remaining),
     resetText: stringValue(bucket.description),
   };
   if (windowKind.windowSeconds !== undefined) {
     result.windowSeconds = windowKind.windowSeconds;
   }
-  const remaining = remainingFraction(bucket);
   if (remaining !== undefined) {
     const percentUsed = clampPercent((1 - clampFraction(remaining)) * 100);
     result.percentUsed = percentUsed;
@@ -792,8 +792,8 @@ function normalizeModelConfigWindow(raw: unknown): QuotaWindow | undefined {
     label,
     kind: "model",
     resetsAt:
-      parseAgyResetTime(quotaInfo.resetTime) ??
-      parseAgyResetTime(quotaInfo.reset_time),
+      parseAgyResetTime(quotaInfo.resetTime, remaining) ??
+      parseAgyResetTime(quotaInfo.reset_time, remaining),
   };
   if (remaining !== undefined) {
     const percentUsed = clampPercent((1 - clampFraction(remaining)) * 100);
@@ -805,32 +805,18 @@ function normalizeModelConfigWindow(raw: unknown): QuotaWindow | undefined {
     : result;
 }
 
-/**
- * Normalize an Antigravity reset timestamp while omitting zero and pre-epoch
- * sentinels (`0`, `"0"`, `"1970-01-01T00:00:00Z"`, `"0001-01-01T00:00:00Z"`).
- * Antigravity emits the protobuf/Go zero timestamp on untriggered rolling
- * buckets rather than an elapsed 1970 deadline; malformed non-date strings
- * still pass through so downstream cycle resolution fails closed.
- */
-function parseAgyResetTime(value: unknown): string | undefined {
-  if (typeof value === "number") {
-    if (!Number.isFinite(value) || value <= 0) return undefined;
-    const date = new Date(value * 1000);
-    const time = date.getTime();
-    return !Number.isNaN(time) && time > 0 ? date.toISOString() : undefined;
-  }
-  if (typeof value === "string" && value.trim() !== "") {
-    const trimmed = value.trim();
-    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
-      return parseAgyResetTime(Number(trimmed));
-    }
-    const parsed = parseEpochOrIso(trimmed);
-    if (!parsed) return undefined;
-    const time = Date.parse(parsed);
-    if (!Number.isNaN(time) && time <= 0) return undefined;
-    return parsed;
-  }
-  return undefined;
+function parseAgyResetTime(
+  value: unknown,
+  remaining: number | undefined,
+): string | undefined {
+  if (remaining === 1 && typeof value === "string" && value.trim() === "0")
+    return undefined;
+  const parsed = parseEpochOrIso(value);
+  return remaining === 1 &&
+    (value === 0 ||
+      (typeof value === "string" && parsed === "1970-01-01T00:00:00.000Z"))
+    ? undefined
+    : parsed;
 }
 
 function quotaSummaryPayload(

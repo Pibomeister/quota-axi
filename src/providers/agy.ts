@@ -814,7 +814,11 @@ function parseAgyResetTime(
   const parsed = parseEpochOrIso(value);
   return remaining === 1 &&
     (value === 0 ||
-      (typeof value === "string" && parsed === "1970-01-01T00:00:00.000Z"))
+      (typeof value === "string" &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.0+)?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(
+          value,
+        ) &&
+        parsed === "1970-01-01T00:00:00.000Z"))
     ? undefined
     : parsed;
 }

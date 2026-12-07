@@ -745,13 +745,15 @@ function normalizeQuotaSummaryBucket(
   const group = agyWindowGroup(groupName, bucketId);
   const label = `${group.label} ${windowKind.label}`;
   const remaining = remainingFraction(bucket);
+  const parseReset =
+    windowKind.windowSeconds === undefined
+      ? parseEpochOrIso
+      : (value: unknown) => parseAgyResetTime(value, remaining);
   const result: QuotaWindow = {
     id: `${group.id}_${windowKind.id}`,
     label,
     kind: windowKind.kind,
-    resetsAt:
-      parseAgyResetTime(bucket.resetTime, remaining) ??
-      parseAgyResetTime(bucket.reset_time, remaining),
+    resetsAt: parseReset(bucket.resetTime) ?? parseReset(bucket.reset_time),
     resetText: stringValue(bucket.description),
   };
   if (windowKind.windowSeconds !== undefined) {
@@ -792,8 +794,8 @@ function normalizeModelConfigWindow(raw: unknown): QuotaWindow | undefined {
     label,
     kind: "model",
     resetsAt:
-      parseAgyResetTime(quotaInfo.resetTime, remaining) ??
-      parseAgyResetTime(quotaInfo.reset_time, remaining),
+      parseEpochOrIso(quotaInfo.resetTime) ??
+      parseEpochOrIso(quotaInfo.reset_time),
   };
   if (remaining !== undefined) {
     const percentUsed = clampPercent((1 - clampFraction(remaining)) * 100);

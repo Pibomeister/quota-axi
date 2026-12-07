@@ -325,18 +325,44 @@ agy 101 test 9u IPv4 0x2 0t0 TCP 127.0.0.1:64441 (LISTEN)
         groups: [
           {
             name: "Claude and GPT models",
+            buckets: ["5h", "weekly"].map((window) => ({
+              id: `3p-${window}`,
+              window,
+              remaining_fraction: fraction,
+              reset_time: reset,
+            })),
+          },
+        ],
+      });
+      expect(summary?.windows.map(({ resetsAt }) => resetsAt)).toEqual([
+        expected,
+        expected,
+      ]);
+    },
+  );
+
+  it.each([
+    [0, "1970-01-01T00:00:00.000Z"],
+    ["0", new Date("0").toISOString()],
+    ["1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000Z"],
+    ["1969-12-31T18:00:00-06:00", "1970-01-01T00:00:00.000Z"],
+  ])("preserves reset %s for non-rolling windows", (reset, expected) => {
+    for (const resetField of ["resetTime", "reset_time"]) {
+      const summary = normalizeAgyQuotaSummary({
+        groups: [
+          {
+            name: "Gemini Models",
             buckets: [
               {
-                id: "3p-5h",
-                window: "5h",
-                remaining_fraction: fraction,
-                reset_time: reset,
+                id: "gemini-custom",
+                window: "custom",
+                remaining_fraction: 1,
+                [resetField]: reset,
               },
             ],
           },
         ],
       });
-      expect(summary?.windows).toHaveLength(1);
       expect(summary?.windows[0]?.resetsAt).toBe(expected);
 
       const userStatus = normalizeAgyUserStatus({
@@ -347,8 +373,8 @@ agy 101 test 9u IPv4 0x2 0t0 TCP 127.0.0.1:64441 (LISTEN)
                 label: "Claude Sonnet Fixture",
                 modelOrAlias: { model: "MODEL_FIXTURE_CLAUDE_SONNET" },
                 quotaInfo: {
-                  remaining: { case: "remainingFraction", value: fraction },
-                  resetTime: reset,
+                  remainingFraction: 1,
+                  [resetField]: reset,
                 },
               },
             ],
@@ -357,8 +383,8 @@ agy 101 test 9u IPv4 0x2 0t0 TCP 127.0.0.1:64441 (LISTEN)
       });
       expect(userStatus?.windows).toHaveLength(1);
       expect(userStatus?.windows[0]?.resetsAt).toBe(expected);
-    },
-  );
+    }
+  });
 });
 
 describe("Antigravity provider", () => {
@@ -560,6 +586,61 @@ describe("Antigravity provider", () => {
       "model:model_fixture_claude_sonnet",
     ]);
   });
+
+  it.each([
+    ["RetrieveUserQuotaSummary", "gemini_unknown"],
+    ["GetUserStatus", "model:fixture"],
+    ["GetCommandModelConfigs", "model:fixture"],
+  ] as const)(
+    "marks a full non-rolling window from %s stale",
+    async (method, id) => {
+      const resetTime = "1970-01-01T00:00:00Z";
+      const modelConfig = {
+        clientModelConfigs: [
+          {
+            label: "Fixture",
+            quotaInfo: { remainingFraction: 1, resetTime },
+          },
+        ],
+      };
+      const responses = {
+        RetrieveUserQuotaSummary: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-custom",
+                  window: "custom",
+                  remaining_fraction: 1,
+                  reset_time: resetTime,
+                },
+              ],
+            },
+          ],
+        },
+        GetUserStatus: { userStatus: { cascadeModelConfigData: modelConfig } },
+        GetCommandModelConfigs: modelConfig,
+      };
+      const fetched = await fetchQuotaWithRuntime(
+        runtimeWith({
+          ps: "123 /Users/test/.local/bin/agy\n",
+          lsof: lsofFor(123, 64440),
+          responses: {
+            [`https:64440:/exa.language_server_pb.LanguageServerService/${method}`]:
+              responses[method],
+          },
+        }),
+      );
+      const result = withQuotaSemantics(fetched, "2026-12-06T03:06:11.227Z");
+
+      expect(result.state).toMatchObject({ status: "stale", stale: true });
+      expect(result.windows).toMatchObject([
+        { id, resetsAt: "1970-01-01T00:00:00.000Z" },
+      ]);
+      expect(result.quotaSemantics?.status).toBe("unknown");
+    },
+  );
 
   it("continues past a malformed endpoint to a later valid port", async () => {
     const result = await fetchQuotaWithRuntime(

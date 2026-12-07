@@ -809,8 +809,7 @@ function parseAgyResetTime(
   value: unknown,
   remaining: number | undefined,
 ): string | undefined {
-  if (remaining === 1 && typeof value === "string" && value.trim() === "0")
-    return undefined;
+  if (remaining === 1 && value === "0") return undefined;
   const parsed = parseEpochOrIso(value);
   return remaining === 1 &&
     (value === 0 ||

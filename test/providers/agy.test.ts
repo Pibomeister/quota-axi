@@ -304,6 +304,8 @@ agy 101 test 9u IPv4 0x2 0t0 TCP 127.0.0.1:64441 (LISTEN)
   it.each([
     [1, 0, undefined],
     [1, "0", undefined],
+    [1, " 0 ", new Date(" 0 ").toISOString()],
+    [0.999, "0", new Date("0").toISOString()],
     [1, "1970-01-01T00:00:00Z", undefined],
     [1, "1969-12-31T18:00:00-06:00", undefined],
     [1, "1970", "1970-01-01T00:00:00.000Z"],
@@ -1299,57 +1301,64 @@ exec node "$0-cli.js" "$@"
     }
   });
 
-  it("fails runway and selection closed when a nonzero-use bucket reports a zero-epoch reset", async () => {
-    const generatedAt = "2026-12-06T03:06:11.227Z";
-    const fetched = await fetchQuotaWithRuntime(
-      runtimeWith({
-        ps: "",
-        cliQuota: JSON.stringify({
-          status: "SUCCESS",
-          command: {
-            name: "quota",
-            data: {
-              groups: [
-                {
-                  name: "Claude and GPT models",
-                  buckets: [
-                    {
-                      id: "3p-5h",
-                      window: "5h",
-                      remaining_fraction: 0.5,
-                      reset_time: "1970-01-01T00:00:00Z",
-                    },
-                    {
-                      id: "3p-weekly",
-                      window: "weekly",
-                      remaining_fraction: 0.33,
-                      reset_time: "2026-12-06T03:50:57Z",
-                    },
-                  ],
-                },
-              ],
+  it.each([
+    { remaining: 0.5, reset: "1970-01-01T00:00:00Z" },
+    { remaining: 1, reset: " 0 " },
+  ])(
+    "withholds effective availability for elapsed reset $reset",
+    async ({ remaining, reset }) => {
+      const generatedAt = "2026-12-06T03:06:11.227Z";
+      const fetched = await fetchQuotaWithRuntime(
+        runtimeWith({
+          ps: "",
+          cliQuota: JSON.stringify({
+            status: "SUCCESS",
+            command: {
+              name: "quota",
+              data: {
+                groups: [
+                  {
+                    name: "Claude and GPT models",
+                    buckets: [
+                      {
+                        id: "3p-5h",
+                        window: "5h",
+                        remaining_fraction: remaining,
+                        reset_time: reset,
+                      },
+                      {
+                        id: "3p-weekly",
+                        window: "weekly",
+                        remaining_fraction: 0.33,
+                        reset_time: "2026-12-06T03:50:57Z",
+                      },
+                    ],
+                  },
+                ],
+              },
             },
-          },
+          }),
         }),
-      }),
-    );
+      );
 
-    const result = withQuotaSemantics(fetched, generatedAt);
+      const result = withQuotaSemantics(fetched, generatedAt);
 
-    expect(result.state.status).toBe("stale");
-    expect(result.state.stale).toBe(true);
-    expect(result.quotaSemantics?.effectiveAvailability).toMatchObject([
-      {
-        scope: "claude_gpt",
-        status: "unknown",
-        runway: { status: "unknown" },
-        selection: { status: "unknown" },
-      },
-    ]);
-    expect(
-      result.quotaSemantics?.effectiveAvailability[0]?.effectivePercentRemaining,
-    ).toBeUndefined();
-  });
+      expect(result.state.status).toBe("stale");
+      expect(result.state.stale).toBe(true);
+      expect(result.quotaSemantics?.effectiveAvailability).toMatchObject([
+        {
+          scope: "claude_gpt",
+          status: "unknown",
+          runway: { status: "unknown" },
+          selection: { status: "unknown" },
+        },
+      ]);
+      expect(
+        result.quotaSemantics?.effectiveAvailability[0]
+          ?.effectivePercentRemaining,
+      ).toBeUndefined();
+    },
+  );
 });
 
 function runtimeWith(options: {

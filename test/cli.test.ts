@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseFlags, parseModelsFlags } from "../src/args.js";
 import { main, normalizeArgv } from "../src/cli.js";
 import { authCommand, quotaCommand } from "../src/commands.js";
+import { agyAdapter, fetchQuotaWithRuntime } from "../src/providers/agy.js";
 import { PROVIDERS } from "../src/providers/index.js";
 import { redactedResponse } from "../src/render.js";
 import * as systemTheme from "../src/lib/system-theme.js";
@@ -3264,6 +3265,244 @@ describe("terminal height and the machine output paths", () => {
       expect(tall.length).toBeGreaterThan(0);
     });
   }
+});
+
+describe("Antigravity untriggered zero-epoch reset at CLI seam", () => {
+  it("reports agy fresh across JSON and TOON when an idle 5h bucket carries Unix-epoch reset_time", async () => {
+    useTempCache();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-06T03:06:11.227Z"));
+    const cliPayload = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "quota",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-5h",
+                  window: "5h",
+                  remaining_fraction: 0.98,
+                  reset_time: "2026-12-06T03:32:26Z",
+                },
+                {
+                  id: "gemini-weekly",
+                  window: "weekly",
+                  remaining_fraction: 1,
+                  reset_time: "2026-12-12T22:32:26Z",
+                },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                {
+                  id: "3p-5h",
+                  window: "5h",
+                  remaining_fraction: 1,
+                  reset_time: "1970-01-01T00:00:00Z",
+                },
+                {
+                  id: "3p-weekly",
+                  window: "weekly",
+                  remaining_fraction: 0.33,
+                  reset_time: "2026-12-06T03:50:57Z",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    PROVIDERS.agy = {
+      ...agyAdapter,
+      fetchQuota: () =>
+        fetchQuotaWithRuntime({
+          findCommandPath: async () => "agy",
+          execFileText: async () => cliPayload,
+          requestJson: async () => {
+            throw new Error("unexpected loopback request");
+          },
+        }),
+    };
+
+    const jsonText = await quotaCommand(
+      ["--provider", "agy", "--json", "--no-credential-refresh"],
+      undefined,
+    );
+    const parsed = JSON.parse(jsonText) as QuotaAxiResponse;
+    const agy = parsed.providers[0];
+
+    expect(process.exitCode).toBeUndefined();
+    expect(agy?.state).toEqual({ status: "fresh", stale: false });
+    expect(
+      agy?.windows.find(({ id }) => id === "claude_gpt_5h")?.resetsAt,
+    ).toBeUndefined();
+    expect(jsonText).not.toContain("1970-01-01");
+    expect(agy?.quotaSemantics?.effectiveAvailability).toMatchObject([
+      {
+        scope: "gemini",
+        status: "known",
+        effectivePercentRemaining: 98,
+        runway: { status: "through_reset" },
+        selection: { status: "known" },
+      },
+      {
+        scope: "claude_gpt",
+        status: "known",
+        effectivePercentRemaining: 33,
+        limitingWindowIds: ["claude_gpt_weekly"],
+        runway: { status: "through_reset" },
+        selection: { status: "known" },
+      },
+    ]);
+
+    const toonText = await quotaCommand(
+      ["--provider", "agy", "--no-credential-refresh"],
+      undefined,
+    );
+    expect(
+      toonRows(toonText, "quota").map((row) => [row[0], row[1], row[2]]),
+    ).toEqual([
+      ["agy", "gemini", "98"],
+      ["agy", "claude_gpt", "33"],
+    ]);
+    expect(toonRows(toonText, "attention")).toEqual([]);
+  });
+
+  it("refuses --max-age 10m reuse once a recorded agy reset passes, keeping live post-reset zero-epoch fresh and dropping only the elapsed window on stale fallback", async () => {
+    useTempCache();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-06T03:28:45.000Z"));
+    let cliCalls = 0;
+    let cliAvailable = true;
+    let geminiFiveHourReset = "2026-12-06T03:32:26Z";
+    let geminiFiveHourRemaining = 0.98;
+    PROVIDERS.agy = {
+      ...agyAdapter,
+      fetchQuota: () =>
+        fetchQuotaWithRuntime({
+          findCommandPath: async () => (cliAvailable ? "agy" : undefined),
+          execFileText: async (command) => {
+            if (command === "ps") return "123 /Users/test/.local/bin/agy\n";
+            if (command === "lsof") return "";
+            cliCalls += 1;
+            return JSON.stringify({
+              status: "SUCCESS",
+              command: {
+                name: "quota",
+                data: {
+                  groups: [
+                    {
+                      name: "Gemini Models",
+                      buckets: [
+                        {
+                          id: "gemini-5h",
+                          window: "5h",
+                          remaining_fraction: geminiFiveHourRemaining,
+                          reset_time: geminiFiveHourReset,
+                        },
+                        {
+                          id: "gemini-weekly",
+                          window: "weekly",
+                          remaining_fraction: 1,
+                          reset_time: "2026-12-12T22:32:26Z",
+                        },
+                      ],
+                    },
+                    {
+                      name: "Claude and GPT models",
+                      buckets: [
+                        {
+                          id: "3p-5h",
+                          window: "5h",
+                          remaining_fraction: 1,
+                          reset_time: "1970-01-01T00:00:00Z",
+                        },
+                        {
+                          id: "3p-weekly",
+                          window: "weekly",
+                          remaining_fraction: 0.31,
+                          reset_time: "2026-12-06T03:50:57Z",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            });
+          },
+          requestJson: async () => {
+            throw new Error("unexpected loopback request");
+          },
+        }),
+    };
+
+    const readMaxAge = async () => {
+      const text = await quotaCommand(
+        ["--provider", "agy", "--json", "--max-age", "10m"],
+        undefined,
+      );
+      return (JSON.parse(text) as QuotaAxiResponse).providers[0];
+    };
+
+    const initial = await readMaxAge();
+    expect(cliCalls).toBe(1);
+    expect(initial?.state).toEqual({ status: "fresh", stale: false });
+
+    // Inside --max-age 10m and before 03:32:26Z: reused as fresh with all 4 windows.
+    vi.setSystemTime(new Date("2026-12-06T03:30:00.000Z"));
+    const reused = await readMaxAge();
+    expect(cliCalls).toBe(1);
+    expect(reused?.state).toMatchObject({
+      status: "fresh",
+      stale: false,
+      reused: true,
+      refreshedAt: "2026-12-06T03:28:45.000Z",
+    });
+    expect(reused?.windows.map(({ id }) => id)).toEqual([
+      "gemini_5h",
+      "gemini_weekly",
+      "claude_gpt_5h",
+      "claude_gpt_weekly",
+    ]);
+
+    // Still inside 10m (4m15s old) but past gemini_5h's 03:32:26Z reset:
+    // stillCurrent refuses the whole cached record rather than dropping one window;
+    // when CLI is missing from runner PATH (with no accessible loopback endpoint),
+    // staleFromCache drops only the elapsed gemini_5h window and marks agy stale.
+    vi.setSystemTime(new Date("2026-12-06T03:33:00.000Z"));
+    cliAvailable = false;
+    const staleFallback = await readMaxAge();
+    expect(cliCalls).toBe(1);
+    expect(staleFallback?.state).toMatchObject({
+      status: "stale",
+      stale: true,
+    });
+    expect(staleFallback?.state.reused).toBeUndefined();
+    expect(staleFallback?.windows.map(({ id }) => id)).toEqual([
+      "gemini_weekly",
+      "claude_gpt_5h",
+      "claude_gpt_weekly",
+    ]);
+    expect(
+      staleFallback?.windows.find(({ id }) => id === "claude_gpt_5h"),
+    ).toMatchObject({ percentRemaining: 100 });
+
+    // When CLI is available after the reset and the idle rolled-over gemini_5h
+    // bucket reports Unix-epoch reset_time, the live read stays fresh.
+    cliAvailable = true;
+    geminiFiveHourRemaining = 1;
+    geminiFiveHourReset = "1970-01-01T00:00:00Z";
+    const postResetLive = await readMaxAge();
+    expect(cliCalls).toBe(2);
+    expect(postResetLive?.state).toEqual({ status: "fresh", stale: false });
+    expect(
+      postResetLive?.windows.find(({ id }) => id === "gemini_5h")?.resetsAt,
+    ).toBeUndefined();
+  });
 });
 
 function emptyFreshQuota(

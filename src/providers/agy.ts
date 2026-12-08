@@ -744,18 +744,21 @@ function normalizeQuotaSummaryBucket(
   const windowKind = agyWindowKind(bucket);
   const group = agyWindowGroup(groupName, bucketId);
   const label = `${group.label} ${windowKind.label}`;
+  const remaining = remainingFraction(bucket);
+  const parseReset =
+    windowKind.windowSeconds === undefined
+      ? parseEpochOrIso
+      : (value: unknown) => parseAgyResetTime(value, remaining);
   const result: QuotaWindow = {
     id: `${group.id}_${windowKind.id}`,
     label,
     kind: windowKind.kind,
-    resetsAt:
-      parseEpochOrIso(bucket.resetTime) ?? parseEpochOrIso(bucket.reset_time),
+    resetsAt: parseReset(bucket.resetTime) ?? parseReset(bucket.reset_time),
     resetText: stringValue(bucket.description),
   };
   if (windowKind.windowSeconds !== undefined) {
     result.windowSeconds = windowKind.windowSeconds;
   }
-  const remaining = remainingFraction(bucket);
   if (remaining !== undefined) {
     const percentUsed = clampPercent((1 - clampFraction(remaining)) * 100);
     result.percentUsed = percentUsed;
@@ -802,6 +805,23 @@ function normalizeModelConfigWindow(raw: unknown): QuotaWindow | undefined {
   return result.percentUsed === undefined && !result.resetsAt
     ? undefined
     : result;
+}
+
+function parseAgyResetTime(
+  value: unknown,
+  remaining: number | undefined,
+): string | undefined {
+  if (remaining === 1 && value === "0") return undefined;
+  const parsed = parseEpochOrIso(value);
+  return remaining === 1 &&
+    (value === 0 ||
+      (typeof value === "string" &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.0+)?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(
+          value,
+        ) &&
+        parsed === "1970-01-01T00:00:00.000Z"))
+    ? undefined
+    : parsed;
 }
 
 function quotaSummaryPayload(
